@@ -5,13 +5,13 @@ en el .venv del proyecto, y dejan la máscara de cada sujeto en el espacio de v�
 comprimida, en `<trabajo>/<herramienta>/`. `combina`, en el .venv, interseca las dos, rellena
 huecos, recorta con la misma caja que `cachea_uno` de `cache_ldm100k3d.py`, verifica contra el
 volumen cacheado y escribe `<salida>/mascaras/<split>/<sujeto>.npy` (bool), que es lo que lee
-`train3d.py --mascara-cerebro`. H es la carpeta de herramientas (abajo, cómo armarla):
+`train3d.py`, que las exige (la red ve sólo cerebro). H es la carpeta de herramientas (abajo, cómo armarla):
 
-    CUDA_VISIBLE_DEVICES=0 $H/deepbet/bin/python -I datasets/mascaras_ldm100k3d.py deepbet \\
-        --lista lista_train_2000.txt
-    CUDA_VISIBLE_DEVICES=0 $H/hdbet/bin/python -I datasets/mascaras_ldm100k3d.py hdbet \\
-        --lista lista_train_2000.txt --herramientas $H
-    .venv/bin/python datasets/mascaras_ldm100k3d.py combina --lista lista_train_2000.txt \\
+    CUDA_VISIBLE_DEVICES=1 $H/deepbet/bin/python -I datasets/mascaras_ldm100k3d.py deepbet \\
+        --lista lista_train_8000.txt
+    CUDA_VISIBLE_DEVICES=1 $H/hdbet/bin/python -I datasets/mascaras_ldm100k3d.py hdbet \\
+        --lista lista_train_8000.txt --herramientas $H
+    .venv/bin/python datasets/mascaras_ldm100k3d.py combina --lista lista_train_8000.txt \\
         --split train
 
 Por cerebro, 0.16 s deepbet y 0.51 s HD-BET en una 5070 Ti; en CPU (16 hilos), 0.48 y 21.8 s.
@@ -294,7 +294,7 @@ if __name__ == "__main__":
 # Sin TTA, HD-BET cuesta 5x menos (0.51 contra 2.53 s en GPU) y su Dice contra la versión con TTA
 # es 0.9972 [0.9958–0.9978] en 24 sujetos: con el margen de 1 vóxel de `ddr.data3d`, el 0.0 %
 # [0.0–0.3] de los cubos 48^3 que salen de esta intersección toca algo que la de con TTA deja
-# afuera (docs/bitacora.md, «Datos: LDM_100k en 3D»). Costo derivado de esos tiempos: 0.67 s por
+# afuera (docs/porque-del-codigo.md, MÁSCARA DE CEREBRO). Costo derivado de esos tiempos: 0.67 s por
 # cerebro en GPU, ~0.4 h para 2 000 y ~1.5 h para 8 000; en CPU, 12 h y 50 h.
 
 ---------------------------------------------------------------------------------------------------

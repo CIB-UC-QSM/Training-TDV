@@ -1,10 +1,7 @@
-"""Datos 2D: parches, augmentación, ruido y PSNR.
+"""Datos 2D: parches `[C, H, W]` float32, augmentación, ruido y PSNR.
 
-Agnóstico del dominio — trabaja con arreglos `[C, H, W]` en float32. Para otro dataset alcanza con
-registrar un cargador en `IMAGE_LOADERS` y ajustar `channels` / `noise_scale` en `train.py`.
-
-Ojo con la escala: `T` y `lambda` se aprenden *para* un rango de datos concreto. Entrenar en [0,1]
-y aplicar a datos en ppm sin normalizar es el problema que en `../tdv` obliga a calibrar `alpha`.
+`T` y `lambda` se aprenden para un rango de datos: aplicar a otra escala (χ en ppm) pide calibrar
+`alpha`, como en `../tdv`.
 """
 
 from __future__ import annotations
@@ -29,7 +26,6 @@ __all__ = [
 
 
 # --- CARGADORES ------------------------------------------------------------------------------
-# Punto de extensión para un dataset nuevo: IMAGE_LOADERS[".fits"] = mi_lector
 
 def _load_pil(path: Path, channels: int) -> np.ndarray:
     """PNG/JPG de 8 bits, normalizados a [0, 1]."""
@@ -44,7 +40,7 @@ def _load_pil(path: Path, channels: int) -> np.ndarray:
 
 
 def _load_numpy(path: Path, channels: int) -> np.ndarray:
-    """`.npy` / `.npz`, sin normalizar: se asume que ya vienen en la escala deseada."""
+    """`.npy` / `.npz`, sin normalizar."""
     a = np.load(path)
     if hasattr(a, "files"):
         a = a[a.files[0]]
@@ -74,9 +70,7 @@ def load_image(path: str | Path, channels: int = 3) -> np.ndarray:
 def list_images(root: str | Path, splits: Sequence[str]) -> list[Path]:
     """Archivos de `<root>/images/<split>/`, en orden estable.
 
-    Nota sobre BSDS500: reorganizó BSDS300, y **CBSD68 vive en `val`**. Por eso las 400 imágenes
-    de entrenamiento son `train + test`, y `val` se reserva entero. Entrenar sobre `val` sería
-    fuga de datos y volvería incomparable el 31.53 dB.
+    En BSDS500, CBSD68 vive en `val`: se entrena con `train + test` y `val` queda reservado.
     """
     root = Path(root)
     files: list[Path] = []
@@ -90,11 +84,24 @@ def list_images(root: str | Path, splits: Sequence[str]) -> list[Path]:
     return files
 
 
+def _filtra(files: Sequence[str | Path], names: Sequence[str] | None) -> list[Path]:
+    """`files` como `Path`, restringidos a los de `names` (por nombre sin extensión)."""
+    files = [Path(f) for f in files]
+    if names is None:
+        return files
+    wanted = {Path(n).stem for n in names}
+    files = [p for p in files if p.stem in wanted]
+    missing = wanted - {p.stem for p in files}
+    if missing:
+        raise FileNotFoundError(f"faltan {len(missing)}: {sorted(missing)[:5]}")
+    return files
+
+
 # --- RUIDO Y MÉTRICA -------------------------------------------------------------------------
 
 def add_noise(y: torch.Tensor, sigma: float, generator=None, noise_scale: float = 255.0):
-    """Ruido gaussiano de desviación `sigma/noise_scale`. Con 255, `sigma` va en niveles de 8 bits,
-    que es como lo reporta el paper. Se re-muestrea en cada iteración, nunca se precomputa."""
+    """Ruido gaussiano de desviación `sigma/noise_scale` (con 255, `sigma` en niveles de 8 bits,
+    como el paper)."""
     noise = torch.randn(y.shape, generator=generator, dtype=y.dtype, device=y.device)
     return y + (sigma / noise_scale) * noise
 
@@ -114,13 +121,11 @@ def psnr(x, y, data_range: float = 1.0) -> float:
 class PatchDataset2D(Dataset):
     """Parches aleatorios con flips y rotaciones de 90° (la augmentación del paper).
 
-    `__len__` es `length`, no el número de imágenes: es un generador de parches con longitud
-    declarada, y eso es lo que fija el número de iteraciones. El ruido NO se agrega acá.
+    `__len__` es `length`, no el número de imágenes. El ruido no se agrega acá.
     """
 
     def __init__(self, files, patch_size=93, channels=3, length=100_000, seed=0, augment=True):
         self.patch_size, self.length, self.seed, self.augment = patch_size, length, seed, augment
-        # BSDS400 son 400 imágenes de ~481x321: entran holgadas en RAM.
         self.images = [load_image(f, channels) for f in files]
 
     @classmethod
@@ -131,8 +136,7 @@ class PatchDataset2D(Dataset):
         return self.length
 
     def __getitem__(self, index: int) -> torch.Tensor:
-        # Semilla por índice: el parche número i es siempre el mismo, sin sincronizar estado
-        # entre los workers del DataLoader.
+        # Semilla por índice: el parche i es siempre el mismo, sin estado entre workers.
         rng = np.random.default_rng((self.seed, index))
         img = self.images[rng.integers(len(self.images))]
 
@@ -159,15 +163,8 @@ class ImageDataset2D(Dataset):
     """Imágenes completas para evaluación. `names` restringe al subconjunto canónico (CBSD68)."""
 
     def __init__(self, files, channels=3, names: Sequence[str] | None = None):
-        files = [Path(f) for f in files]
-        if names is not None:
-            wanted = {Path(n).stem for n in names}
-            files = [p for p in files if p.stem in wanted]
-            missing = wanted - {p.stem for p in files}
-            if missing:
-                raise FileNotFoundError(f"faltan {len(missing)}: {sorted(missing)[:5]}")
-        self.files = files
-        self.images = [load_image(p, channels) for p in files]
+        self.files = _filtra(files, names)
+        self.images = [load_image(p, channels) for p in self.files]
 
     @classmethod
     def from_root(cls, root, split, channels=3, names=None):

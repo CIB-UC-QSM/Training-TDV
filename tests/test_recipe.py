@@ -44,7 +44,7 @@ def test_delta_adam_es_el_desplazamiento_publicado():
 
 def test_regla_2delta():
     """Que los DEFAULTS despejen `DELTA_ADAM` con margen. El nombre dice «regla 2-delta» y esa
-    regla está retirada (bitácora, «Lo que dejó el 2D»): el factor 2 era una elección y
+    regla está retirada (docs/porque-del-codigo.md, RECETA): el factor 2 era una elección y
     nunca predijo nada —`tinit/B-larga` arrancó EN 2·delta y murió con `T = 0`, `1.1·delta` terminó
     las 100 000—. El test se queda porque lo que assertea sigue valiendo como tripwire de
     procedencia: que nadie baje los init en silencio. No renombrado para no romper referencias.

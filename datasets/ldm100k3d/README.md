@@ -25,7 +25,7 @@ listas `lista_*.txt`; el script que arma todo está un nivel arriba, en
 | `escaneo/escalares.npz` | por sujeto, percentil 99.5 crudo, fracción de tejido, fracción oscura y cuantiles 10/50/90 en la caja central, vóxeles saturados; `ok` marca los que se leyeron |
 | `seleccion.npz` | la PCA de las miniaturas y los índices de la selección (control de calidad, evaluación, orden del k-center voraz); queda en la `--salida` de `selecciona` |
 | `lista_eval.txt` | 12 sujetos, uno por línea: el más cercano a cada centroide de un k-means en el espacio PCA |
-| `lista_train_<N>.txt` | N sujetos de entrenamiento (1 000, 2 000 y 8 000), disjuntos de los de evaluación. La de 1 000 es un subconjunto de la de 2 000, sus líneas 1–500 y 1 001–1 500, para las pruebas cortas: dos corridas con 2 000 no entraban en la RAM de la máquina del autor |
+| `lista_train_<N>.txt` | N sujetos de entrenamiento (1 000, 2 000 y 8 000), disjuntos de los de evaluación. La de 1 000 es un subconjunto de la de 2 000, sus líneas 1–500 y 1 001–1 500, para las pruebas cortas: dos corridas con 2 000 no entraban en la RAM de la máquina del autor. `train3d.py` usa la de 8 000 |
 | `images/<split>/sub-XXXXXX.npy` | float16 `[D, H, W]` en [0, 1], recortado a la caja del tejido con 4 vóxeles de margen |
 | `mascaras/<split>/sub-XXXXXX.npy` | bool, de la misma forma que su `images/<split>/sub-XXXXXX.npy` y alineada vóxel a vóxel: el cerebro según deepbet ∩ HD-BET sin TTA. La lee `train3d.py --mascara-cerebro` |
 | `mascaras-nifti/<herramienta>/sub-XXXXXX.npz` | la máscara de cada herramienta en el espacio del NIfTI (160×224×160), comprimida: el paso intermedio de las de arriba |
@@ -38,7 +38,7 @@ Medido el 2026-10-08 sobre 200 volúmenes sorteados: la caja del tejido mide 144
 144–154 y en el eje 2 toca el borde del campo en los 200; el 38–51 % (p1–p99) de los vóxeles
 crudos vale exactamente 0.
 Un volumen cacheado pesa 9.9 MB de mediana (10.9 MB entero), así que 2 000 son ~19 GB en RAM y
-8 000, ~78 GB.
+8 000, ~78 GB: por eso `train3d.py` los lee del disco.
 
 ## Cómo se elige
 
@@ -68,9 +68,9 @@ que arman las listas de esta carpeta:
 | 8 000 | **mezcla** | 3.606 | 4.734 | 5.081 |
 
 La mezcla queda cerca del sorteo en la mediana y cerca del voraz en la cola: la de 2 000 cubre las
-colas mejor que un sorteo de 8 000 (máximo 5.999 contra 8.378). Con `--z 6 --n 500 2000 8000`,
-como se corrió `scripts/selecciona_ldm100k.py`, las listas son otras y la cobertura casi la
-misma: máximo 5.987 la mezcla de 2 000 contra 7.921 el sorteo de 8 000.
+colas mejor que un sorteo de 8 000 (máximo 5.999 contra 8.378). Con `--z 6 --n 500 2000 8000`
+las listas son otras y la cobertura casi la misma: máximo 5.987 la mezcla de 2 000 contra 7.921 el
+sorteo de 8 000.
 
 Todo sale de un generador con semilla fija (`--seed 20261008`) consumido en orden, así que la lista
 de un N depende de la lista `--n` completa: `--n 2000 8000` y `--n 500 2000 8000` dan listas de
@@ -97,7 +97,7 @@ python datasets/cache_ldm100k3d.py selecciona --escaneo datasets/ldm100k3d/escan
     --n 2000 8000 --n-eval 12 --salida /tmp/seleccion-ldm100k3d
 # 3. volúmenes normalizados y recortados, de las listas versionadas
 python datasets/cache_ldm100k3d.py cachea --lista lista_eval.txt --split val
-python datasets/cache_ldm100k3d.py cachea --lista lista_train_2000.txt --split train
+python datasets/cache_ldm100k3d.py cachea --lista lista_train_8000.txt --split train
 ```
 
 `--rawdata` apunta por defecto a la copia de LDM_100k en la máquina del autor. Necesita `nibabel`,
@@ -114,12 +114,12 @@ que cada volumen cacheado sea, bit a bit, el que sale del NIfTI con esa caja. Lo
 tiempos (0.67 s por cerebro en GPU), en el docstring del script. Las de `val` las usa la
 validación: con `--mascara-cerebro`, `val/psnr_cerebro` sale de ellas, `best.pth` se elige con él
 y la corrida no arranca si falta alguna. Se generaron el 2026-10-12, con la alineación
-verificada.
+verificada; las 6 938 que faltaban para la lista de 8 000, el 2026-11-26.
 
 ## Cómo se entrena sobre esto
 
 `train3d.py` arma `PatchDataset3D(archivos, ...)` con los archivos en el orden de `--train-list`
-(por defecto `lista_train_2000.txt`): sortea parches de 48³ con al menos 35 % de tejido (con
+(por defecto `lista_train_8000.txt`): sortea parches de 48³ con al menos 35 % de tejido (con
 `--mascara-cerebro`, cubos enteros dentro del cerebro según `mascaras/train/`) y una de las 48
 simetrías del cubo. `PatchDataset3D.from_root` también existe, pero ordena por nombre e
 ignora el orden de la lista. Y

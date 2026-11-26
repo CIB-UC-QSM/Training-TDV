@@ -40,7 +40,8 @@ REPO = Path(__file__).resolve().parents[1]
 # Con la CPU compartida, los hilos por defecto de torch vuelven estas redes chicas ~30x más lentas
 # (medido el 2026-10-08). Todas las corridas usan los mismos, así que la comparación no depende de
 # cuántos sean.
-ENTORNO = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "4"}
+ENTORNO = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "2",
+           "MKL_NUM_THREADS": "2"}
 N = 12                                   # iteraciones de la corrida seguida
 K = 6                                    # el corte de la rama
 EVALUA = 3                               # divide a los dos cortes: la última de `k` no sobra
@@ -51,15 +52,23 @@ HITOS = ["--hitos", "3", "6", "9"]       # uno antes de cada corte, uno en la 6 
 # corte con pasos aceptados entre medio, que es donde vive el alias de `rebobina()`.
 FORZADO = ["--guard", "1", "--guard-ventana", "1", "--guard-seguidos", "2", "--guard-limpias",
            "1", "--guard-respaldo", "1000"]
+# Con `--ciego` y la ganancia relativa, la semilla 22 rebobina en la 6 y en la 10, con un rechazo
+# en la 9: lo que piden los dos cortes de abajo.
+CIEGO_22 = ["--ciego", "--seed", "22", "--aug-signo", "--aug-ganancia", "2"]
 VARIANTES = {
     # Respaldo cada 4 iteraciones: el de la 7 cuenta limpias de los dos lados del corte en la 6.
     # Con la ventana de 2 el relativo se arma en la 2, y el respaldo se refresca desde ahí.
     "receta": HITOS + ["--guard-respaldo", "4", "--guard-ventana", "2"],
-    "disyuntor": HITOS + FORZADO + ["--sigma-max", "55", "--aug-signo", "--aug-ganancia", "2"],
+    # El rebobinado de la 10 es el segundo seguido al respaldo de la 1: la corrida queda TRABADA.
+    # Acá se mira el rebobinado solo (`--trabada avisa`); la respuesta, en "trabada".
+    "disyuntor": HITOS + FORZADO + CIEGO_22 + ["--trabada", "avisa"],
+    "trabada": HITOS + FORZADO + CIEGO_22,
 }
 # (variante, corte). El disyuntor se corta en la 6 justo tras un rebobinado (con el `rebobina()` de
-# hoy, Adam y el respaldo comparten tensores) y en la 9 con una racha de rechazos a medias.
-CASOS = [("receta", 6), ("disyuntor", 6), ("disyuntor", 9)]
+# hoy, Adam y el respaldo comparten tensores) y en la 9 con una racha de rechazos a medias; la
+# trabada, en la 9, antes de la respuesta de la 10 (el corte a mitad del sondeo va en
+# `test_reanudar_a_mitad_del_sondeo_es_bit_a_bit`).
+CASOS = [("receta", 6), ("disyuntor", 6), ("disyuntor", 9), ("trabada", 9)]
 
 
 def volumen(rng, forma):
@@ -71,8 +80,10 @@ def volumen(rng, forma):
     return np.where(cabeza, 0.2 + 0.8 * textura, 0.0)
 
 
-def arma_datos(raiz):
-    """El layout de `datasets/ldm100k3d`: `images/<split>/*.npy` en float16 y sus listas."""
+def arma_datos(raiz, mascaras=True):
+    """El layout de `datasets/ldm100k3d`: `images/<split>/*.npy` en float16 y sus listas y, con
+    `mascaras`, las de cerebro, que `train3d` exige: una caja a 1 vóxel del borde por volumen de
+    entrenamiento (315 cubos de 18^3) y la de `arma_mascaras_val` por los de validación."""
     rng = np.random.default_rng(0)
     for split, n in (("train", 3), ("val", 2)):
         carpeta = raiz / "images" / split
@@ -82,13 +93,19 @@ def arma_datos(raiz):
             # Ejes distintos: una transpuesta confundida no pasa.
             np.save(carpeta / f"{nombre}.npy", volumen(rng, (24, 26, 28)).astype(np.float16))
         (raiz / f"lista_{split}.txt").write_text("".join(f"{x}\n" for x in nombres))
-    # Sin W&B y sin evaluación QSM: las prenden sólo los tests de abajo que las miran.
+    if mascaras:
+        arma_mascaras(raiz, bordes=(1, 1, 1))
+        arma_mascaras_val(raiz)
+    # Sin W&B, sin evaluación QSM (ni Sim2, ni meseta), sin épocas y sin otros SNR de
+    # validación: los prenden sólo los tests de abajo que los miran.
     return ["--data-root", str(raiz), "--train-list", str(raiz / "lista_train.txt"),
             "--eval-list", str(raiz / "lista_val.txt"), "--mode", "referencia", "--sin-compilar",
             "--workers", "0", "--features", "4", "--patch", "16", "--eval-recorte", "16",
             "--lote", "2", "--micro-lote", "1", "--log-every", str(LOGUEA),
             "--eval-every", str(EVALUA), "--iterations", str(N), "--seguimiento", "no",
-            "--qsm-datos", ""]
+            "--qsm-datos", "", "--qsm-sim2", "", "--meseta", "0", "--no-epocas", "--val-snr",
+            # La receta del lote 32 aunque el lote sea 2: los tests miden su aritmética.
+            "--lr", "4e-4", "--betas", "0.9", "0.999"]
 
 
 def lanza(base, salida, *banderas, codigo=None, entorno=ENTORNO):
@@ -162,15 +179,16 @@ def corridas(tmp_path_factory):
     seguida = {v: raiz / v / "seguida" for v in VARIANTES}
     reanudada = {(v, k): raiz / v / f"reanudada-{k}" for v, k in CASOS}
 
-    # La seguida del disyuntor guarda su estado en cada iteración: el test del respaldo los lee.
+    # Las seguidas del disyuntor y de la trabada guardan su estado en cada iteración: los tests
+    # del respaldo y del estado validado los leen.
     salidas = espera(
         *[lanza(base, seguida[v], *VARIANTES[v],
-                "--guardar-cada", "1" if v == "disyuntor" else str(N)) for v in VARIANTES],
+                "--guardar-cada", str(N) if v == "receta" else "1") for v in VARIANTES],
         *[lanza(base, reanudada[v, k], *VARIANTES[v], "--iterations", str(k),
                 "--guardar-cada", str(k)) for v, k in CASOS],
         lanza(base, raiz / "un-micro-lote", "--micro-lote", "2", "--iterations", "2"),
         lanza(base, raiz / "un-parche", "--lote", "1", "--iterations", "1"),
-        lanza(base, raiz / "auto", "--lote", "4", "--micro-lote", "auto", "--vram-gb", "1.5",
+        lanza(base, raiz / "auto", "--lote", "4", "--micro-lote", "auto", "--vram-gb", "0.8",
               "--iterations", "1"))
     logs = {v: log(out) for v, (out, _) in zip(VARIANTES, salidas)}
     primeras = {c: out for c, (out, _) in zip(CASOS, salidas[len(VARIANTES):])}
@@ -232,38 +250,117 @@ def test_la_receta_es_la_de_train():
     assert config == esperada
 
 
-def test_t_init_respeta_la_regla_2delta():
-    """Que los defaults 3D despejen `2·DELTA_ADAM`, como `tests/test_recipe.py::test_regla_2delta`.
-    La «regla 2-δ» está retirada (bitácora, «Lo que dejó el 2D»): no es un piso. Queda
-    como tripwire de procedencia —que nadie baje el `T_init` del 3D en silencio— y no se renombra
-    para no romper referencias."""
-    assert train3d.T_INIT >= 2 * train3d.DELTA_ADAM
-    assert train3d.opciones().parse_args(["--out", "x"]).t_init == train3d.T_INIT
+def test_otro_lote_sigue_la_regla_de_raiz_cuadrada_de_adam():
+    """Con --lote κ·32 y sin --lr ni --betas: lr ×√κ y 1 − β ×κ (Malladi et al., 2022, def. 5.2).
+    El paso de Adam ante un pico, δ = lr/√(1−β₂), no cambia, así que T y λ iniciales quedan los de
+    la receta. Con sólo --lr, δ sube y T y λ lo siguen."""
+    p = train3d.opciones()
+    a = p.parse_args(["--out", "x", "--lote", "48"])
+    train3d.completa_receta(a)
+    assert a.lr == pytest.approx(train.LR * math.sqrt(1.5), rel=1e-15)
+    assert a.betas == pytest.approx([0.85, 0.9985], rel=1e-15)
+    assert a.t_init == pytest.approx(train.T_INIT, rel=1e-12)
+    assert a.lambda_init == pytest.approx(train.LAMBDA_INIT, rel=1e-12)
+    b = p.parse_args(["--out", "x", "--lote", "48", "--lr", "8e-4", "--betas", "0.9", "0.999"])
+    train3d.completa_receta(b)
+    assert b.t_init == pytest.approx(2 * train.T_INIT) and b.lambda_init == pytest.approx(0.2)
+
+
+def test_la_receta_con_banderas_llega_al_modelo_al_calendario_y_a_adam(tmp_path, capsys):
+    """--lr, --betas, --t-inicial, --lambda-inicial, --pasos y --lr-bajada: con sus defaults, la
+    receta; con otros, el modelo, el calendario y Adam los usan, y T inicial sigue a 8·δ_Adam."""
+    p = train3d.opciones()
+    b = p.parse_args(["--out", "x", "--lr", "1e-4", "--betas", "0.8", "0.99",
+                      "--lambda-inicial", "0.2", "--pasos", "5", "--lr-bajada", "0.25"])
+    train3d.completa_receta(b)
+    assert b.t_init == 8 * (1e-4 / math.sqrt(1 - 0.99))
+    cfg = train3d.vnet_config3d(b.t_init, 4, b.lambda_init, b.pasos)
+    assert (cfg["S"], cfg["lambda"]["init"], cfg["T"]["init"]) == (5, 0.2, b.t_init)
+    assert VNet3D(cfg).S == 5
+    assert train3d.lr_en(3, [1, 2], b.lr, b.lr_bajada) == 1e-4 * 0.25 ** 2
+    c = p.parse_args(["--out", "x", "--t-inicial", "0.05"])
+    train3d.completa_receta(c)
+    assert c.t_init == 0.05
+    # Sin checkpointing, la memoria predicha escala con S.
+    assert train3d.vram_predicha(2, 48, "rapido", False, pasos=20) > train3d.vram_predicha(
+        2, 48, "rapido", False)
+    # Una corrida corta en CPU: Adam con el lr y las betas pedidos, y la red con su S.
+    out, base = tmp_path / "r", arma_datos(tmp_path / "datos")
+    train3d.main([*base, "--out", str(out), "--iterations", "2", "--eval-every", "2",
+                  "--lr", "1e-4", "--betas", "0.8", "0.99", "--pasos", "3"])
+    estado = torch.load(out / "last.pth", weights_only=False)
+    assert estado["optimizer"]["param_groups"][0]["betas"] == (0.8, 0.99)
+    assert estado["config"]["S"] == 3
+    assert "lr=0.0001 | betas=0.8, 0.99 | S=3 |" in capsys.readouterr().out
+    malo = p.parse_args(["--out", "x", "--pasos", "0", "--meseta", "0", "--seguimiento", "no"])
+    train3d.completa_receta(malo)
+    with pytest.raises(SystemExit):
+        train3d.revisa_banderas(p, malo)
 
 
 def test_los_defaults_son_la_receta():
-    """Las banderas de test (`--features`, `--eval-recorte`, `--patch`, `--lote`...) existen para
-    achicar la red en CPU; si alguna cambiara su default, la corrida real sería otra."""
-    a = train3d.opciones().parse_args(["--out", "x"])
+    """Las banderas ocultas (`--features`, `--eval-recorte`, `--patch`, `--lote`...) existen para
+    los tests en CPU y los modos de diagnóstico; con sus defaults, la corrida es la receta de las
+    corridas 3D, y lo fijo lo pone `completa_receta`. Si alguno cambiara, la corrida real sería
+    otra. Las visibles son sólo las de experimento."""
+    p = train3d.opciones()
+    visibles = {a.option_strings[0] for a in p._actions
+                if a.help != train3d.OCULTA and a.option_strings[0] != "-h"}
+    assert visibles == {"--out", "--reanudar", "--pesos", "--iterations", "--seed", "--sigma",
+                        "--ciego", "--aug-ganancia", "--meseta", "--meseta-desde",
+                        "--meseta-mitades", "--lr-bajada", "--qsm-target-std",
+                        "--qsm-target-std-sim2", "--fraccion-borde", "--lr", "--betas",
+                        "--t-inicial", "--lambda-inicial", "--pasos"}
+    a = p.parse_args(["--out", "x"])
     assert (a.patch, a.lote, a.micro_lote, a.vram_gb) == (48, 32, "auto", 96.0)
-    assert a.workers == 2 and not a.sonda_vram
-    # No es receta (está en LIBRES), pero el costo derivado es el de 96^3
-    # (docs/porque-del-codigo.md, ESTABILIDAD).
-    assert a.estabilidad_lado == qsm3d.LADO_ESTABILIDAD == 96
+    assert a.workers == 2 and not a.sonda_vram and not a.sobreajuste
     assert a.features == train.FEATURES == 32
     assert a.eval_recorte == train3d.EVAL_RECORTE == 128
     assert a.iterations == train3d.ITERACIONES_TANDA
     # En 3D `referencia` cuesta ~21x y a 48^3 x 4 no entra en 16 GB.
-    assert a.mode == "rapido"
-    assert a.hitos is None and not a.sin_compilar
-    assert a.sigma_max == 0.0 and not a.aug_signo and a.aug_ganancia == 1.0
-    assert not a.mascara_cerebro
-    # El disyuntor 3D: razón 10, sin cota absoluta y respaldo cada 50 (bitácora, «Qué pasó con
-    # los estallidos»); la ventana, la racha y las limpias son las del 2D.
-    assert (a.guard, a.guard_abs, a.guard_respaldo) == (
-        train3d.GUARD_3D, math.inf, train3d.GUARD_RESPALDO_3D) == (10, math.inf, 50)
+    assert a.mode == "rapido" and not a.sin_compilar and not a.checkpointing
+    # Épocas de la lista de 8 000, validar, QSM y estado cada 500 iteraciones, log cada 25, W&B
+    # online, QSM en COSMOS y Sim2 en cada validación, y la validación a otros SNR.
+    assert a.epocas and a.train_list == "datasets/ldm100k3d/lista_train_8000.txt"
+    assert (a.eval_every, a.guardar_cada, a.log_every) == (500, 500, 25)
+    assert a.seguimiento == "online" and a.eval_qsm_cada == 0
+    assert (a.qsm_datos, a.qsm_sim2) == ("datasets/qsm_cosmos", "datasets/qsm_sim2_me")
+    assert a.val_snr == [25.0, 50.0, 100.0] and a.qsm_max_iter == 100
+    assert (a.qsm_target_std, a.qsm_target_std_sim2) == ([0.0175, 0.042, 0.11], [0.058, 0.092])
+    # La receta del paper, con bandera: lr, betas, T y λ iniciales los pone `completa_receta` según
+    # el lote (abajo); S y la bajada del lr a la mitad.
+    assert (a.lr, a.betas, a.t_init, a.lambda_init) == (None, None, None, None)
+    assert a.pasos == 10 and a.lr_bajada == 0.5
+    # El lr: sin hitos, la meseta de paciencia 2 con el PSNR, desde la 0 y hasta 5 mitades.
+    assert a.hitos == [] and (a.meseta, a.meseta_psnr) == (2, True)
+    assert (a.meseta_desde, a.meseta_mitades) == (0, 5)
+    assert not a.aug_signo and a.aug_ganancia == 1.0 and a.fraccion_limpias == 0.0
+    # Sin cubos de borde: la red ve sólo cubos enteros dentro del cerebro.
+    assert a.fraccion_borde == 0.0
+    # El disyuntor 3D: razón 10 y respaldo cada 50 (docs/porque-del-codigo.md, DISYUNTOR EN 3D); la
+    # ventana, la racha y las limpias son las del 2D.
+    assert (a.guard, a.guard_respaldo) == (train3d.GUARD_3D, train3d.GUARD_RESPALDO_3D) == (10, 50)
     assert (a.guard_ventana, a.guard_seguidos, a.guard_limpias) == (
         train.GUARD_VENTANA, train.GUARD_SEGUIDOS, train.GUARD_LIMPIAS)
+    assert a.guard_amp == math.inf
+    # Una corrida TRABADA se responde; --pesos re-entrena con el Adam del archivo y la rampa.
+    assert a.trabada == "responde" and a.pesos_adam and a.rampa
+    # Lo fijo, sin bandera: cerebro, T_init, sin clip ni cota absoluta, y el ruido.
+    for k in ("mascara_cerebro", "clip", "guard_abs", "sigma_min", "sigma_max", "sigma_log"):
+        assert not hasattr(a, k), k
+    train3d.completa_receta(a)
+    assert a.mascara_cerebro and a.t_init == train3d.T_INIT
+    assert (a.lr, a.betas, a.lambda_init) == (train.LR, list(train.BETAS), train.LAMBDA_INIT)
+    assert (a.clip, a.guard_abs) == (math.inf, math.inf) and not hasattr(a, "ciego")
+    assert (a.sigma, a.sigma_min, a.sigma_max, a.sigma_log) == (25.0, 0.0, 0.0, False)
+    # La evaluación QSM: μ por sujeto (los óptimos lineales de los grids) y, en COSMOS, la máscara
+    # del desafío; libres al reanudar, como el resto de la evaluación.
+    assert (a.qsm_mu_cosmos, a.qsm_mu_sim2, a.qsm_mascara_cosmos) == (0.008, 0.0232, "desafio")
+    assert {"qsm_mu_cosmos", "qsm_mu_sim2", "qsm_mascara_cosmos"} <= train3d.LIBRES
+    assert "msk.mat" in train3d.QSM_ARCHIVOS
+    ciego = p.parse_args(["--out", "x", "--ciego"])
+    train3d.completa_receta(ciego)
+    assert (ciego.sigma_min, ciego.sigma_max, ciego.sigma_log) == (0.81, 42.0, True)
     modelo = VNet3D(train3d.vnet_config3d(a.t_init, a.features))
     assert sum(p.numel() for p in modelo.R.parameters()) == 1_162_112
 
@@ -316,8 +413,8 @@ def test_el_disyuntor_se_puede_cambiar_al_reanudar():
 # --- MEMORIA ---------------------------------------------------------------------------------
 
 # La grilla de costo medida en la 5070 Ti el 2026-10-08 (forward + backward con `R.grad`
-# compilado; bitácora, «Costo y memoria»): (modo, parche, micro-lote, checkpointing) -> pico de
-# `max_memory_allocated` en GiB. Falta la fila sin `torch.compile`, que el modelo no cubre. El
+# compilado; docs/porque-del-codigo.md, MEMORIA): (modo, parche, micro-lote, checkpointing) -> pico
+# de `max_memory_allocated` en GiB. Falta la fila sin `torch.compile`, que el modelo no cubre. El
 # borrador que la midió checkpointeaba los S pasos: lo que en `train3d` hace la entrada con
 # gradiente (--guard-amp).
 GRILLA = {
@@ -458,11 +555,8 @@ def test_micro_lote_auto_deja_la_menor_cantidad_de_trozos():
     (["--meseta", "-1"], "no pueden ser negativos"),
     (["--meseta", "2", "--meseta-desde", "-5"], "no pueden ser negativos"),
     (["--meseta", "2", "--qsm-datos", ""], "--meseta 2 decide con el NRMSE QSM"),
-    (["--meseta-desde", "10000"], "necesitan --meseta N"),
-    (["--meseta-psnr"], "necesitan --meseta N"),
+    (["--meseta", "0", "--meseta-desde", "10000"], "necesita --meseta N"),
     (["--qsm-max-iter", "0"], "--qsm-max-iter 0: tiene que ser al menos 1"),
-    (["--sigma-log"], "--sigma-log pide --sigma-max > 0"),
-    (["--sigma-log", "--sigma-max", "55"], "--sigma-log pide --sigma-max > 0"),
     (["--fraccion-limpias", "1"], "--fraccion-limpias 1: tiene que estar en [0, 1)"),
     (["--qsm-target-std", "0"], "--qsm-target-std 0.0: tiene que ser positivo y finito"),
     (["--qsm-target-std", "nan"], "--qsm-target-std nan: tiene que ser positivo y finito"),
@@ -480,7 +574,9 @@ def test_un_micro_lote_imposible_es_un_error(banderas, mensaje, tmp_path, capsys
     lote vacío, una meseta negativa o sin datos QSM, y `auto` cuando ni un parche entra."""
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     with pytest.raises(SystemExit) as salida:
-        train3d.main(["--out", str(tmp_path / "x"), *banderas])
+        # Sin W&B ni meseta, que piden credencial y COSMOS antes que lo que se prueba.
+        train3d.main(["--out", str(tmp_path / "x"), "--seguimiento", "no", "--meseta", "0",
+                      *banderas])
     assert salida.value.code == 2
     assert mensaje in capsys.readouterr().err
     assert not (tmp_path / "x").exists()
@@ -498,7 +594,7 @@ def test_sin_gpu_y_compilado_no_entrena_en_cpu(tmp_path, capsys, monkeypatch):
     rng = torch.get_rng_state()
     try:
         with pytest.raises(SystemExit) as salida:
-            train3d.main(["--out", str(tmp_path / "x")])
+            train3d.main(["--out", str(tmp_path / "x"), "--seguimiento", "no", "--meseta", "0"])
     finally:
         torch.set_rng_state(rng)
     assert salida.value.code == 2
@@ -512,7 +608,8 @@ def test_la_sonda_sin_gpu_termina_con_un_mensaje_claro(tmp_path, capsys, monkeyp
     en `--out`, y dice por qué."""
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     with pytest.raises(SystemExit) as salida:
-        train3d.main(["--out", str(tmp_path / "sonda"), "--sonda-vram"])
+        train3d.main(["--out", str(tmp_path / "sonda"), "--sonda-vram", "--seguimiento", "no",
+                      "--meseta", "0"])
     assert salida.value.code == 2
     error = capsys.readouterr().err
     assert "--sonda-vram" in error and "GPU" in error and "tarjeta de destino" in error
@@ -521,19 +618,20 @@ def test_la_sonda_sin_gpu_termina_con_un_mensaje_claro(tmp_path, capsys, monkeyp
 
 def test_auto_registra_el_micro_lote_efectivo(corridas):
     """`auto` se resuelve antes de arrancar: `config.json`, el estado y el log llevan el número.
-    En CPU el presupuesto es --vram-gb: 1.5 GiB dejan 1.35 útiles, y a 16^3 en `referencia` entran
-    2 parches (1.18 GiB predichos) y no 4 (1.76). `config.json` lleva además el commit del código,
-    también sin W&B (la corrida va con --seguimiento no)."""
+    En CPU el presupuesto es --vram-gb: 0.8 GiB dejan 0.72 útiles, y a 16^3 en `referencia`, con
+    las 4 features de los tests (lo de cada vóxel escala con ellas), entran 2 parches (0.68 GiB
+    predichos) y no 4 (0.75). `config.json` lleva además el commit del código, también sin W&B
+    (la corrida va con --seguimiento no)."""
     carpeta = corridas["raiz"] / "auto"
     config = json.loads((carpeta / "config.json").read_text())
     assert config["micro_lote"] == 2 and config["commit"] == train3d.commit_git()
     assert estado(carpeta, 1)["args"]["micro_lote"] == 2
-    assert ("dispositivo: cpu, sin memoria que medir | presupuesto 1.50 GiB, 1.35 útiles | "
-            "micro-lote 2 (auto), pico predicho 1.18 GiB") in corridas["auto"]
+    assert ("dispositivo: cpu, sin memoria que medir | presupuesto 0.80 GiB, 0.72 útiles | "
+            "micro-lote 2 (auto), pico predicho 0.68 GiB") in corridas["auto"]
     assert "lote 4 = 2x2 de 16^3" in corridas["auto"]
-    assert "(predicho 1.18)" in corridas["auto"]
+    assert "(predicho 0.68)" in corridas["auto"]
     hecho = json.loads((carpeta / "estado.json").read_text())
-    assert hecho["vram_predicha_gb"] == 1.18 and hecho["vram_pico_gb"] == 0.0
+    assert hecho["vram_predicha_gb"] == 0.68 and hecho["vram_pico_gb"] == 0.0
 
 
 def test_reanudar_con_otro_micro_lote_avisa_y_sigue(corridas):
@@ -558,45 +656,43 @@ def test_reanudar_con_otro_micro_lote_avisa_y_sigue(corridas):
 
 # --- MÁSCARA DE CEREBRO ----------------------------------------------------------------------
 
-def arma_mascaras(raiz):
-    """Una por volumen de entrenamiento, como las deja `mascaras_ldm100k3d.py combina`: dos cajas
-    (a 2 y a 1 vóxel del borde) y una vacía, que aloja 105, 315 y 0 cubos de 18^3 (16 + 2 · 1)."""
+def arma_mascaras(raiz, bordes=(2, 1, None)):
+    """Una por volumen de entrenamiento, como las deja `mascaras_ldm100k3d.py combina`: por
+    defecto dos cajas (a 2 y a 1 vóxel del borde) y una vacía, que alojan 105, 315 y 0 cubos de
+    18^3 (16 + 2 · 1). Pisa las que haya."""
     carpeta = raiz / "mascaras" / "train"
-    carpeta.mkdir(parents=True)
-    for i, borde in enumerate((2, 1, None)):
+    carpeta.mkdir(parents=True, exist_ok=True)
+    for i, borde in enumerate(bordes):
         m = np.zeros((24, 26, 28), bool)
         if borde is not None:
             m[borde:-borde, borde:-borde, borde:-borde] = True
         np.save(carpeta / f"sub-train{i}.npy", m)
 
 
-def test_mascara_cerebro(corridas, tmp_path):
-    """Con la bandera, `train3d` lee una máscara por volumen de entrenamiento, deja fuera del
-    sorteo al que no aloja ningún cubo, lo dice en el log y la registra en `config.json`, y elige
-    `best.pth` por el PSNR en el cerebro. Sin las máscaras de entrenamiento o sin las de
-    validación se niega antes de tocar `--out` y dice cómo generarlas. Es receta: reanudar con
-    otro valor se rechaza, en los dos sentidos."""
+def test_mascara_cerebro(tmp_path):
+    """La red ve sólo cerebro y no hay bandera: `train3d` lee una máscara por volumen de
+    entrenamiento, deja fuera del sorteo al que no aloja ningún cubo, lo dice en el log, lo
+    registra en `config.json` y elige `best.pth` por el PSNR de la validación, que es en el
+    cerebro. Sin las máscaras de entrenamiento o sin las de validación se niega antes de tocar
+    `--out` y dice cómo generarlas. Un estado entrenado con cráneo (sin `mascara_cerebro` o con
+    False) no se reanuda."""
     base = arma_datos(tmp_path / "datos")
     arma_mascaras(tmp_path / "datos")
-    arma_mascaras_val(tmp_path / "datos")
-    sin_mascaras = arma_datos(tmp_path / "sin")
-    sin_val = arma_datos(tmp_path / "sin-val")
+    sin_mascaras = arma_datos(tmp_path / "sin", mascaras=False)
+    sin_val = arma_datos(tmp_path / "sin-val", mascaras=False)
     arma_mascaras(tmp_path / "sin-val")
-    con, receta = tmp_path / "con", corridas["reanudada"]["receta", K]
+    con = tmp_path / "con"
     procesos = [
-        lanza(base, con, "--mascara-cerebro", "--iterations", "2", "--eval-every", "1",
-              "--guardar-cada", "2"),
-        lanza(sin_mascaras, tmp_path / "falta", "--mascara-cerebro"),
-        lanza(corridas["base"], tmp_path / "prende", "--mascara-cerebro",
-              *VARIANTES["receta"], "--reanudar", str(receta / f"estado-{K:06d}.pth")),
-        lanza(sin_val, tmp_path / "falta-val", "--mascara-cerebro")]
+        lanza(base, con, "--iterations", "2", "--eval-every", "1", "--guardar-cada", "2"),
+        lanza(sin_mascaras, tmp_path / "falta"),
+        lanza(sin_val, tmp_path / "falta-val")]
     (salida, error), = espera(procesos[0])
-    (_, falta), (_, prende), (_, falta_val) = espera(*procesos[1:], codigo=2)
+    (_, falta), (_, falta_val) = espera(*procesos[1:], codigo=2)
     historia, final = json.loads((con / "history.json").read_text()), estado(con, 2)
-    assert len(historia) == 2 and all("psnr_cerebro" in h for h in historia)
-    assert final["best_psnr"] == max(h["psnr_cerebro"] for h in historia)
-    assert final["mejor"]["iteration"] == max(historia, key=lambda h: h["psnr_cerebro"])[
-        "iteration"]
+    assert len(historia) == 2
+    assert not any(k.endswith(("_cerebro", "_tejido")) for h in historia for k in h)
+    assert final["best_psnr"] == max(h["psnr"] for h in historia)
+    assert final["mejor"]["iteration"] == max(historia, key=lambda h: h["psnr"])["iteration"]
     assert "faltan 2 de 2 máscaras de validación" in falta_val
     assert not (tmp_path / "falta-val").exists()
     assert ("máscara de cerebro: 2 de 3 volúmenes con cubos de 16^3 a 1 vóxel o más del borde; "
@@ -606,12 +702,63 @@ def test_mascara_cerebro(corridas, tmp_path):
     assert estado(con, 2)["args"]["mascara_cerebro"] is True
     assert traza(con).shape == (2, train3d.COLUMNAS)
 
-    assert "faltan 3 de 3 máscaras" in falta and "mascaras_ldm100k3d.py combina" in falta
+    assert "faltan 3 de 3 máscaras de cerebro" in falta
+    assert "mascaras_ldm100k3d.py combina" in falta
     assert not (tmp_path / "falta").exists()
-    assert "cambian ['mascara_cerebro']" in prende
-    (_, apaga), = espera(lanza(base, con, "--iterations", "4",
-                               "--reanudar", str(con / "estado-000002.pth")), codigo=2)
-    assert "cambian ['mascara_cerebro']" in apaga
+    # Con cráneo: el estado de la 2 sin la clave (anterior a la máscara) y con False.
+    rutas = []
+    for valor in ("sin", False):
+        viejo = estado(con, 2)
+        if valor == "sin":
+            del viejo["args"]["mascara_cerebro"]
+        else:
+            viejo["args"]["mascara_cerebro"] = valor
+        rutas.append(tmp_path / f"craneo-{valor}.pth")
+        torch.save(viejo, rutas[-1])
+    for (_, rechazo) in espera(*(lanza(base, con, "--iterations", "4", "--reanudar", str(r))
+                                 for r in rutas), codigo=2):
+        assert "cambian ['mascara_cerebro']" in rechazo
+
+
+# Envuelve la validación de denoising: imprime, por cada volumen que pasa por la red, el máximo de
+# |entrada| fuera de la máscara del cerebro (`FUERA <valor>`).
+MIRA_ENTRADA = """
+import sys, torch, train3d
+ev = train3d.evaluate_denoising3d
+def envuelta(model, dataset, *a, **k):
+    vistos, original = [], model.forward
+    def forward(x, z):
+        vistos.append(x.detach().float().cpu())
+        return original(x, z)
+    model.forward = forward
+    try:
+        return ev(model, dataset, *a, **k)
+    finally:
+        del model.forward
+        for i, x in enumerate(vistos):
+            fuera = ~torch.from_numpy(dataset.cerebro[i])
+            print("FUERA", float(x[0, 0][fuera].abs().max()), flush=True)
+train3d.evaluate_denoising3d = envuelta
+train3d.main(sys.argv[1:])
+"""
+
+
+def test_la_validacion_ve_lo_que_ve_el_admm(tmp_path):
+    """La red no ve nunca cráneo ni fondo, y en ellos diverge (docs/porque-del-codigo.md, MÁSCARA
+    DE CEREBRO): la validación
+    de denoising (la de --sigma y la de cada --val-snr) le pasa siempre la ruidosa por la máscara
+    del cerebro, con ceros afuera, como el ADMM (M·v). Si vuelve a pasar el recorte entero, algún
+    `FUERA` deja de ser 0."""
+    base = arma_datos(tmp_path / "datos")
+    carpeta = tmp_path / "datos" / "mascaras" / "val"
+    for i in range(2):
+        m = np.zeros((24, 26, 28), bool)
+        m[3:13, 3:-3, 3:-3] = True                 # la mitad del recorte de 16³ queda afuera
+        np.save(carpeta / f"sub-val{i}.npy", m)
+    (salida, _), = espera(lanza(base, tmp_path / "con", "--iterations", "2",
+                                "--eval-every", "2", "--val-snr", "50", codigo=MIRA_ENTRADA))
+    fuera = [float(l.split()[1]) for l in salida.splitlines() if l.startswith("FUERA")]
+    assert len(fuera) == 4 and all(v == 0.0 for v in fuera)   # 2 volúmenes × (σ y SNR 50)
 
 
 # --- CALENDARIO DEL LR -----------------------------------------------------------------------
@@ -758,6 +905,12 @@ def test_reanudar_da_la_misma_corrida_bit_a_bit(corridas, variante, corte):
     if variante == "receta":
         # Respaldos en la 3, la 7 y la 11: el de la 7 necesita las 6 limpias de antes del corte.
         assert not t[:, 8].any() and final_a["it_respaldo"] == 11
+    elif variante == "trabada":
+        # El corte cae antes de la respuesta de la 10: el estado validado viaja en el estado, y la
+        # respuesta después del corte vuelve a él.
+        corte_estado = estado(b, corte)
+        assert corte_estado["validado"] is not None and corte_estado["trabadas"] == 0
+        assert final_a["trabadas"] == 1
     elif corte == 6:
         # Rebobinado en el corte, paso aceptado después y otro rebobinado al mismo respaldo: si
         # el alias de Adam con el respaldo no sobreviviera al estado, volvería a otros pesos.
@@ -796,6 +949,46 @@ def test_una_rama_cambia_el_calendario_y_nada_mas(corridas):
     rama_mala, continua_mala = corridas["rechazos"]
     assert "cambian ['sigma']" in rama_mala
     assert "cambian ['hitos']" in continua_mala
+
+
+def test_pesos_carga_solo_la_red_y_otra_arquitectura_no(tmp_path):
+    """--pesos: la red arranca con los pesos del archivo (T y λ incluidos), exactos; con otras
+    features, `strict` no la carga. No va con --reanudar."""
+    p, cfg = train3d.opciones(), train3d.vnet_config3d(0.1, 4)
+    fuente = VNet3D(cfg)
+    with torch.no_grad():
+        for prm in fuente.parameters():
+            prm.add_(0.01 * torch.randn_like(prm))
+    ruta = tmp_path / "estado.pth"
+    torch.save({"model": fuente.state_dict(), "config": cfg}, ruta)
+    args = p.parse_args(["--out", str(tmp_path / "o"), "--pesos", str(ruta), "--features", "4",
+                         "--sin-compilar"])
+    m = train3d.arma_modelo(p, args, cfg, torch.device("cpu"), None)
+    assert m.state_dict().keys() == fuente.state_dict().keys()
+    assert all(torch.equal(a, b) for a, b in zip(m.state_dict().values(),
+                                                 fuente.state_dict().values()))
+    with pytest.raises(RuntimeError):
+        train3d.arma_modelo(p, args, train3d.vnet_config3d(0.1, 8), torch.device("cpu"), None)
+    ambas = p.parse_args(["--out", str(tmp_path / "o"), "--pesos", str(ruta), "--reanudar",
+                          str(ruta)])
+    train3d.completa_receta(ambas)
+    with pytest.raises(SystemExit):
+        train3d.revisa_banderas(p, ambas)
+
+
+def test_la_ganancia_relativa_va_con_ciego(tmp_path):
+    """--aug-ganancia > 1 exige --ciego (con σ fijo le quitaría a α lo único que hace) y G ≥ 1; con
+    --ciego, la receta lo dice (`ganancia_relativa`), para que --reanudar rechace la de antes."""
+    p = train3d.opciones()
+    for banderas in (["--aug-ganancia", "5"], ["--ciego", "--aug-ganancia", "0.5"]):
+        a = p.parse_args(["--out", str(tmp_path / "o"), *banderas])
+        train3d.completa_receta(a)
+        with pytest.raises(SystemExit):
+            train3d.revisa_banderas(p, a)
+    a = p.parse_args(["--out", str(tmp_path / "o"), "--ciego", "--aug-ganancia", "5"])
+    train3d.completa_receta(a)
+    train3d.revisa_banderas(p, a)
+    assert a.ganancia_relativa is True
 
 
 def test_el_estado_lleva_la_traza_y_el_mejor(corridas):
@@ -942,7 +1135,7 @@ def test_seguir_y_morir_no_queda_terminada(corridas, tmp_path):
 def test_el_respaldo_del_estado_es_el_del_momento_en_que_se_tomo(corridas):
     """El respaldo que viaja en `estado-<it>.pth` tiene que ser el estado de la iteración en que se
     tomó. Si `rebobina()` no copiara, tras un rebobinado Adam adoptaría los tensores del respaldo,
-    y el paso aceptado siguiente los mutaría (bitácora, «El disyuntor en 3D»)."""
+    y el paso aceptado siguiente los mutaría (docs/porque-del-codigo.md, DISYUNTOR EN 3D)."""
     carpeta = corridas["seguida"]["disyuntor"]
     for it in range(1, N + 1):
         e = estado(carpeta, it)
@@ -953,6 +1146,35 @@ def test_el_respaldo_del_estado_es_el_del_momento_en_que_se_tomo(corridas):
         assert igual(pesos, cuando["model"]), it
         assert igual(adam["state"], cuando["optimizer"]["state"]), it
         assert ventana == cuando["escala"], it
+
+
+def test_una_corrida_trabada_vuelve_a_la_validacion_sana(corridas):
+    """La misma corrida que "disyuntor", respondiendo: idéntica hasta el segundo rebobinado al
+    respaldo de la 1 (la 10), que la deja TRABADA. Ahí vuelve al estado de la última validación
+    sana (pesos, Adam y efectiva), que pasa a ser el respaldo; el lr se parte desde la 11 como un
+    hito más de la meseta; y las iteraciones siguientes sondean sin paso de Adam y sin contar como
+    rechazos."""
+    carpeta, avisa = corridas["seguida"]["trabada"], corridas["seguida"]["disyuntor"]
+    t, t_avisa = traza(carpeta), traza(avisa)
+    assert bit_a_bit(t[:9], t_avisa[:9]) and bit_a_bit(t[9, :12], t_avisa[9, :12])
+    e10, final = estado(carpeta, 10), estado(carpeta, N)
+    assert t[9, 9] and e10["trabadas"] == 1 and e10["sondeo"] == train3d.SONDEO
+    v = e10["it_validado"]
+    assert v in (3, 6, 9) and estado(carpeta, v)["history"][-1]["iteration"] == v
+    assert igual(e10["model"], estado(carpeta, v)["model"])
+    assert igual(e10["optimizer"]["state"], estado(carpeta, v)["optimizer"]["state"])
+    assert e10["it_respaldo"] == v and t[9, 12] == e10["efectiva_validado"]
+    assert e10["meseta"]["hitos"] == [10]
+    assert t[:, 11].tolist() == [train3d.lr_en(it, [3, 6, 9, 10]) for it in range(1, N + 1)]
+    assert (t[10:, 8] == 1).all() and not t[10:, 9].any()
+    assert final["rechazos"] == e10["rechazos"] and len(final["normas_sondeo"]) == N - 10
+    salida = corridas["logs"]["trabada"]
+    assert any("SE DESTRABA (1.ª vez): vuelve al estado de la validación sana de la it "
+               f"{v}" in linea for linea in salida)
+    assert json.loads((carpeta / "estado.json").read_text())["trabadas"] == 1
+    eventos = [e for h in json.loads((carpeta / "history.json").read_text())
+               for e in h.get("eventos", [])]
+    assert [e["tipo"] for e in eventos] == ["trabada"] and eventos[0]["vuelve_a"] == v
 
 
 # --- BUCLE Y EVALUACIÓN ----------------------------------------------------------------------
@@ -1005,16 +1227,13 @@ def test_la_evaluacion_mide_todo_el_recorte_y_el_tejido(tmp_path):
 
 QSM_N = 6                                # iteraciones de las corridas con evaluación QSM
 QSM_EVALUA = 3                           # validaciones en la 3 y la 6
-# La estabilidad en 12^3: un cubo que corta los recortes de 16^3 y el COSMOS de 24^3.
 QSM = ["--iterations", str(QSM_N), "--eval-every", str(QSM_EVALUA), "--log-every", "2",
-       "--guardar-cada", str(QSM_EVALUA), "--qsm-max-iter", "3", "--estabilidad-lado", "12"]
-ESTABILIDAD = {"estabilidad", "lambda_max", "estabilidad_cambio"}
-# El ADMM y la estabilidad levantan un OOM, como el de 160^3 en una tarjeta llena.
+       "--guardar-cada", str(QSM_EVALUA), "--qsm-max-iter", "3", "--qsm-target-std", "0.06"]
+# El ADMM levanta un OOM, como el de 160^3 en una tarjeta llena.
 FALLA_QSM = ("import sys, torch, train3d\n"
              "def falla(*args, **kw):\n"
              "    raise torch.cuda.OutOfMemoryError('CUDA out of memory (simulado)')\n"
              "train3d.admm_wtdv = falla\n"
-             "train3d.estabilidad = falla\n"
              "train3d.main(sys.argv[1:])\n")
 # Armar la lámina de QSM levanta: el ADMM terminó y sus métricas no se pueden perder.
 FALLA_LAMINA = ("import sys, train3d\n"
@@ -1026,17 +1245,16 @@ SIN_WANDB = ("import sys, train3d\n"
              "train3d.main(sys.argv[1:])\n"
              "assert 'wandb' not in sys.modules, 'importó wandb'\n")
 HAY_WANDB = importlib.util.find_spec("wandb") is not None
-# `best_qsm.pth` con el NRMSE QSM mínimo y el final, el motivo y la estabilidad forzados, una
-# validación por iteración. La 1 y la 2 bajan el mínimo (la 2 sin cortar, con el final en 90 % y
-# estabilidad 7: no eligen); la 3 tiene el menor final pero no el menor mínimo; la 4 es peor; la
-# 5 no tiene ningún NRMSE finito; la 6 empata con la 2. Queda la 2.
-PASOS = [1.0, 7.0, 0.5, 0.5, 0.5, 1.0]
+# `best_qsm.pth` con el NRMSE QSM mínimo y el final y el motivo forzados, una validación por
+# iteración. La 1 y la 2 bajan el mínimo (la 2 sin cortar y con el final en 90 %: no eligen); la 3
+# tiene el menor final pero no el menor mínimo; la 4 es peor; la 5 no tiene ningún NRMSE finito;
+# la 6 empata con la 2. Queda la 2.
 MINIMOS = [5.0, 4.0, 4.5, 4.6, math.nan, 4.0]
 NRMSE = [6.0, 90.0, 3.0, 4.7, math.nan, 4.1]
 MOTIVOS = ["corte", "max_iter", "corte", "corte", "no_finito", "corte"]
 MEJOR_QSM = 2
 CLAVES_BEST_QSM = {"config", "model", "iteration", "psnr", "target_std", "nrmse_min_pct",
-                   "iter_min", "nrmse_final_pct", "iteraciones", "motivo", "estabilidad"}
+                   "iter_min", "nrmse_final_pct", "iteraciones", "motivo"}
 BUSCA_BEST_QSM = "best_qsm.pth: el de menor NRMSE QSM mínimo del ADMM, el de su mejor iteración"
 
 
@@ -1046,17 +1264,13 @@ DOS_MINIMOS = [5.0, 4.0, 3.0, 6.0]
 DOS_FINALES = [6.0, 5.0, 4.0, 7.0]
 
 
-def forzada(pasos, nrmse, minimos=None, motivos=None):
-    """`train3d` con la validación j (desde 0) midiendo `pasos[j]` en sus dos puntos de
-    estabilidad y un ADMM que da `nrmse[j]` de NRMSE final y, si se pasan, `minimos[j]` de mínimo
-    y `motivos[j]` de motivo; lo demás, lo que miden de verdad."""
+def forzada(nrmse, minimos=None, motivos=None):
+    """`train3d` con un ADMM que en la evaluación j (desde 0) da `nrmse[j]` de NRMSE final y, si se
+    pasan, `minimos[j]` de mínimo y `motivos[j]` de motivo; lo demás, lo que mide de verdad."""
     return ("import itertools, sys, train3d\n"
             "from math import inf, nan\n"
-            f"pasos, nrmse, minimos, motivos = {pasos!r}, {nrmse!r}, {minimos!r}, {motivos!r}\n"
-            "est, admm = train3d.estabilidad, train3d.admm_wtdv\n"
-            "n_est, n_admm = itertools.count(), itertools.count()\n"
-            "train3d.estabilidad = lambda *a, **k: {**est(*a, **k),\n"
-            "                                       'paso': pasos[next(n_est) // 2]}\n"
+            f"nrmse, minimos, motivos = {nrmse!r}, {minimos!r}, {motivos!r}\n"
+            "admm, n_admm = train3d.admm_wtdv, itertools.count()\n"
             "def admm_forzado(*a, **k):\n"
             "    j = next(n_admm)\n"
             "    return {**admm(*a, **k), 'nrmse_final': nrmse[j],\n"
@@ -1080,13 +1294,15 @@ def arma_cosmos(carpeta, n=24):
     carpeta.mkdir(parents=True)
     scipy.io.savemat(carpeta / "params.mat", {"phase_use": fase, "kernel": D, "magn_use": magnitud})
     scipy.io.savemat(carpeta / "chi_cosmos.mat", {"chi_cosmos": chi})
+    # La máscara del desafío, que la evaluación usa en el ADMM: como la de verdad, el soporte de χ.
+    scipy.io.savemat(carpeta / "msk.mat", {"msk": (chi != 0).astype(np.uint8)})
     return carpeta
 
 
 def arma_mascaras_val(raiz):
     """Una máscara de cerebro por volumen de evaluación: una caja a 3 vóxeles del borde."""
     carpeta = raiz / "mascaras" / "val"
-    carpeta.mkdir(parents=True)
+    carpeta.mkdir(parents=True, exist_ok=True)
     for i in range(2):
         m = np.zeros((24, 26, 28), bool)
         m[3:-3, 3:-3, 3:-3] = True
@@ -1111,11 +1327,10 @@ def qsm_jsonl(carpeta):
 
 @pytest.fixture(scope="module")
 def con_qsm(tmp_path_factory):
-    """Las corridas de esta sección, en paralelo: sin evaluación QSM, sin ella ni la estabilidad,
-    con ella sobre un COSMOS de juguete de 24^3, con un ADMM y una estabilidad que levantan, con
-    una lámina QSM que levanta, con la carpeta de COSMOS incompleta y sin W&B, con los NRMSE, el
-    motivo y la estabilidad forzados (con un mínimo finito o sin ninguno), con COSMOS y sin la
-    estabilidad y, si wandb está instalado, offline. Después, la de QSM reanudada desde su estado
+    """Las corridas de esta sección, en paralelo: sin evaluación QSM, con ella sobre un COSMOS de
+    juguete de 24^3, con un ADMM que levanta, con una lámina QSM que levanta, con la carpeta de
+    COSMOS incompleta y sin W&B, con los NRMSE y el motivo forzados (con un mínimo finito o sin
+    ninguno), con dos targets y, si wandb está instalado, offline. Después, la de QSM reanudada desde su estado
     de la 3, tres reanudaciones de la forzada que elige que miran `best_qsm.pth` y, con wandb, la
     offline extendida, reanudada desde la 3 y con una rama desde la 3."""
     raiz = tmp_path_factory.mktemp("qsm")
@@ -1125,11 +1340,11 @@ def con_qsm(tmp_path_factory):
     incompleta = raiz / "incompleta"
     incompleta.mkdir()
     shutil.copy(cosmos / "params.mat", incompleta)
+    shutil.copy(cosmos / "msk.mat", incompleta)
     w = entorno_wandb(raiz / "wandb-global")
     con_wandb = ["--seguimiento", "offline"] if HAY_WANDB else []
     corridas = {
         "sin": lanza(base, raiz / "sin", *QSM),
-        "sin-estabilidad": lanza(base, raiz / "sin-estabilidad", *QSM, "--estabilidad-lado", "0"),
         "con": lanza(base, raiz / "con", *QSM, "--qsm-datos", str(cosmos)),
         "falla": lanza(base, raiz / "falla", *QSM, "--qsm-datos", str(cosmos), *con_wandb,
                        codigo=FALLA_QSM, entorno=w),
@@ -1139,15 +1354,13 @@ def con_qsm(tmp_path_factory):
                             codigo=SIN_WANDB),
         "elige": lanza(base, raiz / "elige", *QSM, "--qsm-datos", str(cosmos),
                        "--eval-every", "1", "--guardar-cada", "1",
-                       codigo=forzada(PASOS, NRMSE, minimos=MINIMOS, motivos=MOTIVOS)),
+                       codigo=forzada(NRMSE, minimos=MINIMOS, motivos=MOTIVOS)),
         "sin-minimo": lanza(base, raiz / "sin-minimo", *QSM, "--qsm-datos", str(cosmos),
-                            codigo=forzada([0.5, 0.5], [math.nan] * 2, minimos=[math.nan] * 2,
+                            codigo=forzada([math.nan] * 2, minimos=[math.nan] * 2,
                                            motivos=["no_finito"] * 2)),
-        "qsm-sin-estabilidad": lanza(base, raiz / "qsm-sin-estabilidad", *QSM, "--qsm-datos",
-                                     str(cosmos), "--estabilidad-lado", "0"),
         "dos-targets": lanza(base, raiz / "dos-targets", *QSM, "--qsm-datos", str(cosmos),
                              "--qsm-target-std", "0.06", "0.25", *con_wandb,
-                             codigo=forzada([1.0, 1.0], DOS_FINALES, minimos=DOS_MINIMOS),
+                             codigo=forzada(DOS_FINALES, minimos=DOS_MINIMOS),
                              entorno=w),
     }
     # Validación cada 2 y QSM cada 4: en la 4 y en la última, no en la 2.
@@ -1202,50 +1415,6 @@ def test_la_evaluacion_qsm_no_toca_el_entrenamiento(con_qsm):
     assert final_sin["qsm"] == [] and len(final_con["qsm"]) == 2
 
 
-def test_la_estabilidad_no_toca_el_entrenamiento(con_qsm):
-    """Con la estabilidad y sin ella (`--estabilidad-lado 0`), en `referencia` y CPU: la traza, el
-    log del entrenamiento, los pesos, Adam y los generadores del estado final, bit a bit. La
-    `history.json` es la misma salvo sus claves, que la corrida sin la medición no tiene."""
-    sin, apagada = con_qsm["raiz"] / "sin", con_qsm["raiz"] / "sin-estabilidad"
-    assert bit_a_bit(traza(sin), traza(apagada))
-    assert log(con_qsm["salidas"]["sin"][0]) == log(con_qsm["salidas"]["sin-estabilidad"][0])
-    final_sin, final_apagada = estado(sin, QSM_N), estado(apagada, QSM_N)
-    for clave in ("model", "optimizer", "rng_cpu", "noise_gen"):
-        assert igual(final_sin[clave], final_apagada[clave]), clave
-    medida = json.loads((sin / "history.json").read_text())
-    sin_medir = json.loads((apagada / "history.json").read_text())
-    assert len(medida) == 2 and all(ESTABILIDAD <= set(h) for h in medida)
-    assert [{k: v for k, v in h.items() if k not in ESTABILIDAD} for h in medida] == sin_medir
-    salida = con_qsm["salidas"]["sin-estabilidad"][0]
-    assert "| estabilidad apagada (--estabilidad-lado 0)" in salida
-    assert "    estabilidad" not in salida
-
-
-def test_la_estabilidad_mide_los_puntos_declarados(con_qsm):
-    """Recalculada fuera de la corrida con los pesos de su estado final: en la validación, sobre
-    el cubo central de 12^3 del primer recorte con el ruido de la validación; en QSM, sobre
-    `punto_qsm3d` del COSMOS de juguete. Es lo que dejan `history.json` y `qsm.jsonl`, con el T
-    de esa iteración, y el log lo dice en cada validación."""
-    con, salida = con_qsm["raiz"] / "con", con_qsm["salidas"]["con"][0]
-    final = estado(con, QSM_N)
-    modelo = VNet3D(final["config"])
-    modelo.load_state_dict(final["model"])
-    datos = con_qsm["raiz"] / "datos"
-    eval_set = VolumeDataset3D.from_root(datos, "val", recorte=16,
-                                         names=train3d.lee_lista(datos / "lista_val.txt"))
-    val = qsm3d.estabilidad(modelo, train3d.punto_validacion(eval_set, 12, train3d.SIGMA))
-    qsm = qsm3d.estabilidad(modelo, qsm3d.punto_qsm3d(qsm3d.carga_cosmos(con_qsm["cosmos"]), 12))
-    medidas = (json.loads((con / "history.json").read_text())[-1], qsm_jsonl(con)[-1])
-    for medida, r in zip(medidas, (val, qsm)):
-        assert medida["iteration"] == QSM_N
-        assert medida["lambda_max"] == pytest.approx(r["lambda_max"], rel=1e-6)
-        assert medida["estabilidad"] == pytest.approx(r["paso"], rel=1e-6)
-        assert r["T"] == final["model"]["T"].item()
-    assert "estabilidad con la cadencia de QSM, en 12^3 de validación y 12^3 de COSMOS" in salida
-    for punto in ("val", "qsm"):
-        assert salida.count(f"    estabilidad {punto}: (T/S)·λ_max = ") == 2, punto
-
-
 def test_la_evaluacion_qsm_deja_sus_metricas(con_qsm):
     """Una línea de `qsm.jsonl` por validación, con lo que devuelve `admm_wtdv`; las mismas en el
     log, en `estado.json` (la última y la mejor) y en el estado, que las lleva al reanudar."""
@@ -1255,7 +1424,7 @@ def test_la_evaluacion_qsm_deja_sus_metricas(con_qsm):
     for f in filas:
         assert set(f) == {"iteration", "efectiva", "target_std", "nrmse_final_pct",
                           "nrmse_min_pct", "iter_min", "iteraciones", "alpha", "segundos",
-                          "motivo", "nrmse_trayectoria_pct", "update_trayectoria"} | ESTABILIDAD \
+                          "motivo", "nrmse_trayectoria_pct", "update_trayectoria"} \
             | {"hfen_pct", "xsim", "residuo_dato_pct", "factor_cono", "chi0_nrmse_pct",
                "chi0_hfen_pct", "chi0_xsim", "chi0_residuo_dato_pct", "gt_residuo_dato_pct"}
         assert 0 < f["xsim"] <= 1 and f["hfen_pct"] > 0 and f["chi0_nrmse_pct"] > 0
@@ -1281,14 +1450,15 @@ def test_la_evaluacion_qsm_deja_sus_metricas(con_qsm):
 
 
 def test_la_validacion_mide_nrmse_y_cerebro(con_qsm):
-    """`history.json` lleva el NRMSE de denoising, la estabilidad (con `--eval-qsm-cada 0`, en
-    todas) y, con las máscaras de los de evaluación, el PSNR en el cerebro; el log, también."""
+    """`history.json` lleva el PSNR y el NRMSE de denoising, los dos en el cerebro (no hay otros);
+    el log lo dice."""
     for h in json.loads((con_qsm["raiz"] / "con" / "history.json").read_text()):
-        assert 0 < h["nrmse_pct"] and 0 < h["nrmse_pct_tejido"] and "psnr_cerebro" in h
-        assert ESTABILIDAD <= set(h)
+        assert 0 < h["nrmse_pct"] and "psnr" in h
+        assert not any(k.endswith(("_cerebro", "_tejido")) for k in h)
+        assert not {"estabilidad", "lambda_max"} & set(h)
     salida = con_qsm["salidas"]["con"][0]
-    assert "validación: cada 3 iteraciones y en la última | PSNR en cerebro sí" in salida
-    assert ", en cerebro " in salida
+    assert "validación: cada 3 iteraciones y en la última, en el cerebro | " in salida
+    assert "    eval PSNR en el cerebro " in salida
 
 
 def test_reanudar_con_evaluacion_qsm(con_qsm):
@@ -1315,8 +1485,8 @@ def best_qsm_esperado(carpeta):
 
 
 def test_best_qsm_es_el_de_menor_nrmse_minimo(con_qsm):
-    """Con los NRMSE, el motivo y la estabilidad forzados, `best_qsm.pth` es el estado de la 2,
-    aunque su ADMM no cortó, su final sea 90 % y su estabilidad 7: no lo pisan ni el menor final
+    """Con los NRMSE y el motivo forzados, `best_qsm.pth` es el estado de la 2, aunque su ADMM no
+    cortó y su final sea 90 %: no lo pisan ni el menor final
     (la 3), ni uno sin NRMSE finito (la 5), ni uno peor o empatado (la 4 y la 6). Lleva config,
     pesos, iteración y PSNR de esa validación más sus métricas QSM, sin el optimizer; el log lo
     dice cada vez que se escribe, y cada estado lleva el de su momento. La traza es la de la
@@ -1328,7 +1498,6 @@ def test_best_qsm_es_el_de_menor_nrmse_minimo(con_qsm):
     np.testing.assert_array_equal([f["nrmse_min_pct"] for f in filas], MINIMOS)
     np.testing.assert_array_equal([f["nrmse_final_pct"] for f in filas], NRMSE)
     assert [f["motivo"] for f in filas] == MOTIVOS
-    assert [f["estabilidad"] for f in filas] == PASOS
     best = torch.load(carpeta / "best_qsm.pth", map_location="cpu", weights_only=False)
     assert set(best) == CLAVES_BEST_QSM
     origen, fila = estado(carpeta, MEJOR_QSM), filas[MEJOR_QSM - 1]
@@ -1336,8 +1505,7 @@ def test_best_qsm_es_el_de_menor_nrmse_minimo(con_qsm):
     h = origen["history"][-1]
     assert best["iteration"] == fila["iteration"] == h["iteration"] == MEJOR_QSM
     assert best["psnr"] == h["psnr"]
-    metricas = ("nrmse_min_pct", "iter_min", "nrmse_final_pct", "iteraciones", "motivo",
-                "estabilidad")
+    metricas = ("nrmse_min_pct", "iter_min", "nrmse_final_pct", "iteraciones", "motivo")
     assert {k: best[k] for k in metricas} == {k: fila[k] for k in metricas}
     for it in range(1, QSM_N + 1):
         assert estado(carpeta, it)["mejor_qsm"]["iteration"] == min(it, MEJOR_QSM), it
@@ -1352,10 +1520,9 @@ def test_best_qsm_es_el_de_menor_nrmse_minimo(con_qsm):
 
 
 def test_sin_un_nrmse_finito_no_hay_best_qsm(con_qsm):
-    """Sin un NRMSE mínimo finito en ninguna evaluación, con el ADMM y la estabilidad fallando y
-    sin COSMOS, no hay `best_qsm.pth` y `estado.json` dice null; el arranque dice una vez qué
-    busca o por qué no. Sin la estabilidad (`--estabilidad-lado 0`) se busca y se escribe igual:
-    no elige."""
+    """Sin un NRMSE mínimo finito en ninguna evaluación, con el ADMM fallando y sin COSMOS, no
+    hay `best_qsm.pth` y `estado.json` dice null; el arranque dice una vez qué busca o por qué
+    no."""
     raiz, salidas = con_qsm["raiz"], con_qsm["salidas"]
     for nombre, arranque in (("sin-minimo", BUSCA_BEST_QSM), ("falla", BUSCA_BEST_QSM),
                              ("sin", "best_qsm.pth: no se busca (sin COSMOS)")):
@@ -1368,11 +1535,6 @@ def test_sin_un_nrmse_finito_no_hay_best_qsm(con_qsm):
     assert [f["motivo"] for f in filas] == ["no_finito"] * 2
     assert all(math.isnan(f["nrmse_min_pct"]) for f in filas)
     assert bit_a_bit(traza(raiz / "sin-minimo"), traza(raiz / "sin"))
-    sin_estabilidad = raiz / "qsm-sin-estabilidad"
-    assert BUSCA_BEST_QSM in salidas["qsm-sin-estabilidad"][0]
-    assert len(qsm_jsonl(sin_estabilidad)) == 2 and (sin_estabilidad / "best_qsm.pth").exists()
-    assert json.loads((sin_estabilidad / "estado.json").read_text())["best_qsm"][
-        "estabilidad"] is None
 
 
 def test_con_varios_targets_cuenta_el_de_menor_nrmse_minimo(con_qsm):
@@ -1415,10 +1577,10 @@ def test_con_varios_targets_cuenta_el_de_menor_nrmse_minimo(con_qsm):
 
 def test_best_qsm_sale_de_qsm_jsonl(con_qsm):
     """En toda corrida de esta sección, `best_qsm` de `estado.json` es el que se deduce de
-    `qsm.jsonl`, y `best_qsm.pth` existe sólo si hay uno, con su iteración: también con la
-    estabilidad que da de verdad el modelo de test, al reanudar y en las ramas."""
+    `qsm.jsonl`, y `best_qsm.pth` existe sólo si hay uno, con su iteración: también al reanudar y
+    en las ramas."""
     carpetas = sorted(c for c in con_qsm["raiz"].iterdir() if (c / "estado.json").exists())
-    assert len(carpetas) == (18 if HAY_WANDB else 14)
+    assert len(carpetas) == (16 if HAY_WANDB else 12)
     for carpeta in carpetas:
         esperado = best_qsm_esperado(carpeta)
         assert json.loads((carpeta / "estado.json").read_text())["best_qsm"] == esperado, carpeta
@@ -1442,7 +1604,7 @@ def test_reanudar_repone_o_aparta_best_qsm(con_qsm):
     assert igual(carga(aparta / f"best_qsm-descartada-{MEJOR_QSM:06d}.pth"), carga(tronco))
     assert igual(carga(aparta / "best_qsm.pth"), estado(aparta, 1)["mejor_qsm"])
     primera = qsm_jsonl(raiz / "elige")[0]
-    assert (primera["nrmse_min_pct"], primera["estabilidad"]) == (MINIMOS[0], PASOS[0])
+    assert primera["nrmse_min_pct"] == MINIMOS[0]
     assert json.loads((aparta / "estado.json").read_text())["best_qsm"] == {
         k: primera[k] for k in train3d.RESUMEN_BEST_QSM}
     assert ("best_qsm.pth: no se busca (sin COSMOS) | hereda el del estado, de la 1"
@@ -1452,23 +1614,15 @@ def test_reanudar_repone_o_aparta_best_qsm(con_qsm):
 
 
 def test_un_fallo_de_la_evaluacion_qsm_no_mata_la_corrida(con_qsm):
-    """Con un ADMM y una estabilidad que levantan `torch.cuda.OutOfMemoryError` en cada
-    evaluación, la corrida termina, la traza es la de la corrida sin QSM, y cada fallo queda en
-    el log, en `qsm.jsonl` (y el de la estabilidad de validación, en `history.json`), en
-    `estado.json` y, offline, como `qsm/fallo` = 1 en W&B, sin métricas de estabilidad."""
+    """Con un ADMM que levanta `torch.cuda.OutOfMemoryError` en cada evaluación, la corrida
+    termina, la traza es la de la corrida sin QSM, y cada fallo queda en el log, en `qsm.jsonl`,
+    en `estado.json` y, offline, como `qsm/fallo` = 1 en W&B."""
     raiz, (salida, _) = con_qsm["raiz"], con_qsm["salidas"]["falla"]
     assert bit_a_bit(traza(raiz / "falla"), traza(raiz / "sin"))
     assert salida.count("    qsm FALLÓ (OutOfMemoryError: CUDA out of memory (simulado))") == 2
-    for punto in ("val", "qsm"):
-        assert salida.count(f"    estabilidad {punto} FALLÓ (OutOfMemoryError: CUDA out of "
-                            "memory (simulado)); el entrenamiento sigue") == 2, punto
     filas = qsm_jsonl(raiz / "falla")
     assert [f["iteration"] for f in filas] == [QSM_EVALUA, QSM_N]
     assert all(f["fallo"].startswith("OutOfMemoryError") for f in filas)
-    historia_json = json.loads((raiz / "falla" / "history.json").read_text())
-    for fila in filas + historia_json:
-        assert fila["estabilidad_fallo"].startswith("OutOfMemoryError")
-        assert not ESTABILIDAD & set(fila)
     hecho = json.loads((raiz / "falla" / "estado.json").read_text())
     assert hecho["terminada"] and hecho["qsm_fallos"] == 2 and hecho["qsm_nrmse_mejor_pct"] is None
     if HAY_WANDB:
@@ -1477,7 +1631,6 @@ def test_un_fallo_de_la_evaluacion_qsm_no_mata_la_corrida(con_qsm):
         h = historia(raiz / "falla", rid)
         assert h[QSM_EVALUA]["qsm/fallo"] == h[QSM_N]["qsm/fallo"] == 1
         assert "qsm/nrmse_final_pct" not in h[QSM_N]
-        assert not {"val/estabilidad", "qsm/estabilidad"} & set(h[QSM_N])
 
 
 def test_una_lamina_qsm_rota_no_tira_sus_metricas(con_qsm):
@@ -1556,25 +1709,16 @@ def test_seguimiento_offline_de_una_corrida(con_qsm):
         assert all(fila[k] == v for k, v in seguimiento.metricas_traza(traza(out), paso).items())
         assert fila["train/s_por_it"] > 0
         assert fila["train/grad_norm_max"] >= fila["train/grad_norm"]
-        assert {"val/psnr", "val/psnr_tejido", "val/psnr_cerebro", "val/nrmse_pct",
-                "val/nrmse_pct_tejido"} <= set(fila)
+        assert {"val/psnr", "val/nrmse_pct"} <= set(fila)
+        assert not any(k.endswith(("_cerebro", "_tejido")) for k in fila)
         assert fila["val/denoising"]["_type"] == "image-file"
         assert ("qsm/nrmse_final_pct" in fila) == (paso != 2), paso
         assert ("qsm/reconstruccion" in fila) == (paso != 2), paso
-        # La estabilidad va con la cadencia de QSM, también la de validación.
-        for clave in ("val/estabilidad", "val/lambda_max", "qsm/estabilidad", "qsm/lambda_max"):
-            assert (clave in fila) == (paso != 2), (clave, paso)
     filas = qsm_jsonl(out)
     assert [f["iteration"] for f in filas] == [4, 6]
     assert h[6]["qsm/nrmse_final_pct"] == filas[-1]["nrmse_final_pct"] and h[6]["qsm/fallo"] == 0
     historia_json = json.loads((out / "history.json").read_text())
     assert [x["psnr"] for x in historia_json] == [h[p]["val/psnr"] for p in (2, 4, 6)]
-    assert [ESTABILIDAD <= set(x) for x in historia_json] == [False, True, True]
-    for paso, x, f in zip((4, 6), historia_json[1:], filas):
-        assert (h[paso]["val/estabilidad"], h[paso]["val/lambda_max"]) == (
-            x["estabilidad"], x["lambda_max"])
-        assert (h[paso]["qsm/estabilidad"], h[paso]["qsm/lambda_max"]) == (
-            f["estabilidad"], f["lambda_max"])
     _, config = corrida(out, ident["id"])
     assert config["micro_lote"] == 1 and "commit" in config and config["seguimiento"] == "offline"
     final = resumen_de(out, ident["id"])
@@ -1585,67 +1729,140 @@ def test_seguimiento_offline_de_una_corrida(con_qsm):
 
 
 def test_reanudar_un_estado_sin_banderas_nuevas(corridas, tmp_path):
-    """Un estado anterior a una bandera de receta (uno escrito sin `mascara_cerebro`), a las
-    del seguimiento, la evaluación QSM y la estabilidad y a la clave
-    `qsm` se reanuda:
-    la bandera que falta vale su default. Pasarla prendida sí cambia la receta."""
+    """Un estado anterior a las banderas del seguimiento, la evaluación QSM, la meseta y
+    `--aug-signo` y a la clave `qsm` se reanuda: la bandera que falta vale lo que valía antes de
+    existir (su default o, si cambió, el de `ANTES_DE_LA_BANDERA`).
+    Pasarla con otro valor sí cambia la receta. (Sin `mascara_cerebro`, no: lo prueba
+    `test_mascara_cerebro`.)"""
     carpeta = tmp_path / "corrida"
     shutil.copytree(corridas["reanudada"]["receta", K], carpeta)
     ruta = carpeta / f"estado-{K:06d}.pth"
     viejo = estado(carpeta, K)
-    for clave in ("mascara_cerebro", "seguimiento", "wandb_proyecto", "qsm_datos",
-                  "eval_qsm_cada", "qsm_max_iter", "qsm_target_std", "estabilidad_lado",
+    for clave in ("seguimiento", "wandb_proyecto", "qsm_datos",
+                  "eval_qsm_cada", "qsm_max_iter", "qsm_target_std",
                   "meseta_desde",
-                  "meseta_psnr"):
+                  "meseta_psnr", "aug_signo",
+                  "qsm_mu_cosmos", "qsm_mu_sim2", "qsm_mascara_cosmos",
+                  "trabada", "pesos_adam", "rampa"):
         del viejo["args"][clave]
     del viejo["qsm"], viejo["mejor_qsm"]
+    for clave in train3d.NUEVAS_DE_LA_CORRIDA:
+        del viejo[clave]
     torch.save(viejo, ruta)
     (_, prende), = espera(lanza(corridas["base"], carpeta, *VARIANTES["receta"],
-                                "--mascara-cerebro", "--reanudar", str(ruta)), codigo=2)
-    assert "cambian ['mascara_cerebro']" in prende
-    espera(lanza(corridas["base"], carpeta, *VARIANTES["receta"], "--iterations", str(K + 1),
-                 "--reanudar", str(ruta)))
+                                "--aug-signo", "--reanudar", str(ruta)), codigo=2)
+    assert "cambian ['aug_signo']" in prende
+    (out, _), = espera(lanza(corridas["base"], carpeta, *VARIANTES["receta"],
+                             "--iterations", str(K + 1), "--reanudar", str(ruta)))
     assert bit_a_bit(traza(carpeta), traza(corridas["seguida"]["receta"])[:K + 1])
     assert json.loads((carpeta / "estado.json").read_text())["terminada"]
+    # La evaluación QSM es libre, pero un estado de antes del 2026-11-08 evaluaba con otra: avisa.
+    assert ("AVISO: la evaluación QSM cambia respecto del estado (qsm_mu_sim2 0.008 → 0.0232, "
+            "qsm_mascara_cosmos autor → desafio)") in out
 
 
-def test_la_mascara_de_cerebro_no_cambia_los_psnr_de_antes(tmp_path):
+def test_con_mascaras_la_evaluacion_ve_y_mide_solo_el_cerebro(tmp_path):
     """Con `mascaras`, el recorte es el mismo (la ventana sale del tejido) y la máscara sale de la
-    misma ventana; los PSNR y NRMSE de antes no cambian, y se agregan los del cerebro. Una
+    misma ventana. La red recibe la ruidosa por la máscara, centrada en el borde y con ceros afuera
+    (como el ADMM): lo que hay fuera no cambia su salida. PSNR y NRMSE se miden sólo en el cerebro, y no hay otros. Una
     máscara de otra forma es un error."""
-    rng = np.random.default_rng(1)
-    archivos, carpeta = [], tmp_path / "mascaras"
+    rng = np.random.default_rng(2)
+    carpeta = tmp_path / "mascaras"
     carpeta.mkdir()
-    for i in range(2):
-        vol = volumen(rng, (20, 22, 24)).astype(np.float16)
-        archivos.append(tmp_path / f"v{i}.npy")
-        np.save(archivos[-1], vol)
-        np.save(carpeta / f"v{i}.npy", vol > 0.5)
+    vol = volumen(rng, (20, 22, 24)).astype(np.float16)
+    mascara = np.zeros(vol.shape, bool)
+    mascara[4:16, 4:18, 4:20] = True
+    otro = vol.copy()
+    otro[~mascara] = np.float16(0.9)                 # «cráneo» distinto fuera de la máscara
+    archivos = []
+    for nombre, v in (("a", vol), ("b", otro)):
+        archivos.append(tmp_path / f"{nombre}.npy")
+        np.save(archivos[-1], v)
+        np.save(carpeta / f"{nombre}.npy", mascara)
     sin = VolumeDataset3D(archivos, recorte=16)
     con = VolumeDataset3D(archivos, recorte=16, mascaras=carpeta)
     assert sin.cerebro is None and len(con.cerebro) == 2
-    for recorte, otro, cerebro in zip(sin.recortes, con.recortes, con.cerebro):
-        assert np.array_equal(recorte, otro) and np.array_equal(cerebro, recorte > 0.5)
-
+    for recorte, igual_, cerebro in zip(sin.recortes, con.recortes, con.cerebro):
+        assert np.array_equal(recorte, igual_)
     torch.manual_seed(0)
     modelo = VNet3D(train3d.vnet_config3d(train3d.T_INIT, 4)).eval()
-    a = evaluate_denoising3d(modelo, sin, seed=7)
-    b = evaluate_denoising3d(modelo, con, seed=7, devuelve_primero=True)
-    assert all(a[k] == b[k] for k in a if k != "per_volume")
-    assert "psnr_denoised_cerebro" not in a and "primero" not in a
-    limpia, ruidosa, salida = b["primero"]
+    r = evaluate_denoising3d(modelo, con, seed=7, devuelve_primero=True)
+    assert r["region"] == "cerebro"
+    assert set(r) == {"sigma", "region", "num_volumenes", "psnr_noisy", "psnr_denoised",
+                      "nrmse_noisy", "nrmse_denoised", "per_volume", "primero"}
+    limpia, entrada, salida = r["primero"]
     m = con.cerebro[0]
-    assert np.array_equal(limpia, con.recortes[0])
-    fila = b["per_volume"][0]
-    assert fila["psnr_noisy_cerebro"] == pytest.approx(psnr(ruidosa[m], limpia[m]), abs=1e-6)
-    assert fila["psnr_denoised_cerebro"] == pytest.approx(psnr(salida[m], limpia[m]), abs=1e-6)
-    error = salida.astype(np.float64) - limpia
+    assert (entrada[~m] == 0).all() and (limpia[~m] == 0).all() and (salida[~m] == 0).all()
+    fila = r["per_volume"][0]
+    assert fila["psnr_denoised"] == pytest.approx(psnr(salida[m], limpia[m]), abs=1e-6)
+    assert fila["psnr_noisy"] == pytest.approx(psnr(entrada[m], limpia[m]), abs=1e-6)
+    error = salida[m].astype(np.float64) - limpia[m]
     assert fila["nrmse_denoised"] == pytest.approx(
-        100 * np.linalg.norm(error) / np.linalg.norm(limpia.astype(np.float64)), rel=1e-9)
+        100 * np.linalg.norm(error) / np.linalg.norm(limpia[m].astype(np.float64)), rel=1e-9)
+    # El mismo ruido (índice 0) sobre «a» y sobre «b»: adentro son iguales, afuera no.
+    a = evaluate_denoising3d(modelo, con, seed=7, devuelve_primero=True)["primero"][2]
+    con.recortes, con.cerebro = con.recortes[::-1], con.cerebro[::-1]
+    b = evaluate_denoising3d(modelo, con, seed=7, devuelve_primero=True)["primero"][2]
+    assert np.array_equal(a, b)
 
-    np.save(carpeta / "v1.npy", np.ones((20, 22, 23), bool))
+    np.save(carpeta / "b.npy", np.ones((20, 22, 23), bool))
     with pytest.raises(ValueError, match="máscara"):
         VolumeDataset3D(archivos, recorte=16, mascaras=carpeta)
+
+
+class _Identidad(torch.nn.Module):
+    """Devuelve su entrada y la guarda: lo que la evaluación le pasa a la red, tal cual."""
+
+    def __init__(self):
+        super().__init__()
+        self.vistas = []
+
+    def forward(self, x, z):
+        self.vistas.append(x.clone())
+        return [x]
+
+
+def test_la_validacion_centra_el_borde_y_aplica_la_ganancia(tmp_path):
+    """Con máscara, la red recibe M·(ruidosa − c)·g, con c el valor del limpio en la capa
+    exterior del cerebro (`valor_del_borde`; el borde del recorte no cuenta), y la salida vuelve
+    dividida por g y con c sumado: todo se mide en la escala original. Sumarle una constante al
+    cerebro no cambia lo que mide (docs/porque-del-codigo.md, MÁSCARA DE CEREBRO)."""
+    from evaluate import valor_del_borde
+    rng = np.random.default_rng(3)
+    forma = (18, 18, 18)
+    ejes = np.meshgrid(*(np.arange(n) - 8.5 for n in forma), indexing="ij")
+    mascara = sum(e ** 2 for e in ejes) < 7.5 ** 2
+    capa = mascara & ~ndimage.binary_erosion(mascara, border_value=1)
+    vol = np.where(mascara, 0.3 + 0.2 * rng.random(forma), 0.0)
+    vol[capa] = 0.15
+    assert valor_del_borde(vol, mascara) == pytest.approx(0.15)
+    # El borde del recorte no es borde del cerebro: un cubo lleno no tiene capa exterior.
+    assert valor_del_borde(np.full(forma, 0.4), np.ones(forma, bool)) == 0.0
+
+    carpeta = tmp_path / "mascaras"
+    carpeta.mkdir()
+    reportes = {}
+    for nombre, v in (("a", vol), ("b", np.where(mascara, vol + 0.1, 0.0))):
+        np.save(tmp_path / f"{nombre}.npy", v.astype(np.float32))
+        np.save(carpeta / f"{nombre}.npy", mascara)
+        datos = VolumeDataset3D([tmp_path / f"{nombre}.npy"], recorte=18, mascaras=carpeta)
+        torch.manual_seed(0)
+        modelo = VNet3D(train3d.vnet_config3d(train3d.T_INIT, 4)).eval()
+        reportes[nombre] = evaluate_denoising3d(modelo, datos, sigma=10.0, seed=7)
+        if nombre == "a":
+            for g in (1.0, 4.0):
+                red = _Identidad()
+                r = evaluate_denoising3d(red, datos, sigma=10.0, seed=7, ganancia=g)
+                limpia, _ = datos[0]
+                ruidosa = add_noise(limpia.unsqueeze(0), 10.0,
+                                    torch.Generator().manual_seed(7), 255.0)
+                m = torch.from_numpy(datos.cerebro[0])[None, None]
+                c = valor_del_borde(limpia[0].numpy(), datos.cerebro[0])
+                assert torch.allclose(red.vistas[0], g * (ruidosa - c) * m, atol=1e-6)
+                # La identidad devuelve la entrada: medido en la escala original, la ruidosa.
+                assert r["psnr_denoised"] == pytest.approx(r["psnr_noisy"], abs=1e-4)
+    assert reportes["a"]["psnr_denoised"] == pytest.approx(reportes["b"]["psnr_denoised"],
+                                                           abs=1e-3)
 
 
 # --- TROZOS DESIGUALES, SOBREAJUSTE, MESETA Y W&B ONLINE -------------------------------------
@@ -1662,13 +1879,14 @@ HUELLAS = ("import hashlib, sys, train3d\n"
            "    return g\n"
            "train3d.add_noise = con_huella(train3d.add_noise)\n"
            "train3d.main(sys.argv[1:])\n")
-# El NRMSE QSM mínimo de cada evaluación de la meseta: con paciencia 1 y 2 mitades, la 1 y la 2
-# mejoran, la 3 y la 4 parten el lr (hitos 3 y 4), la 5 mejora y la 6 corta. La 7 y la 8 no llegan
-# a correr. El final salta a contramano, como el de un ADMM que no converge: la meseta no lo mira.
+# El NRMSE QSM mínimo de cada evaluación de la meseta: con paciencia 1, 2 mitades y sólo el NRMSE
+# (sin el PSNR, que la receta mira), la 1 y la 2 mejoran, la 3 y la 4 parten el lr (hitos 3 y 4),
+# la 5 mejora y la 6 corta. La 7 y la 8 no llegan a correr. El final salta a contramano, como el de
+# un ADMM que no converge: la meseta no lo mira.
 NRMSE_MESETA = [5.0, 4.0, 4.5, 4.2, 3.9, 4.0, 9.0, 9.0]
 FINAL_MESETA = [90.0, 140.0, 30.0, 20.0, 100.0, 10.0, 9.0, 9.0]
 MESETA = ["--iterations", "8", "--eval-every", "1", "--guardar-cada", "1", "--meseta", "1",
-          "--meseta-mitades", "2"]
+          "--meseta-mitades", "2", "--no-meseta-psnr"]
 # La meseta Y desde la 3, con el NRMSE mínimo y el PSNR forzados: la 1 y la 2 (1.0 %, que ganarían
 # a todas) no cuentan y la 3 fija los dos mejores; en la 4 el NRMSE no mejora pero el PSNR sí, y no
 # parte; en la 5 ninguno: lr/2 desde la 6; en la 6 mejora el NRMSE; en la 7 ninguno y, sin mitades,
@@ -1691,9 +1909,9 @@ def huellas(salida):
 
 def forzada_psnr(minimos, psnrs):
     """`forzada` con el NRMSE mínimo de cada evaluación QSM en `minimos` y, además, el PSNR de cada
-    validación en `psnrs`: el que elige `best.pth` y mira --meseta-psnr sin --mascara-cerebro."""
+    validación en `psnrs` (en el cerebro): el que elige `best.pth` y mira --meseta-psnr."""
     n = len(minimos)
-    return forzada([1.0] * n, [50.0] * n, minimos=minimos).replace(
+    return forzada([50.0] * n, minimos=minimos).replace(
         "train3d.main(sys.argv[1:])\n",
         f"psnrs = {psnrs!r}\n"
         "ev, n_ev = train3d.evaluate_denoising3d, itertools.count()\n"
@@ -1710,14 +1928,13 @@ def nuevas(tmp_path_factory):
     raiz = tmp_path_factory.mktemp("nuevas")
     base = arma_datos(raiz / "datos")
     cosmos = arma_cosmos(raiz / "cosmos")
-    # Sin el punto de estabilidad, que también pasa por `add_noise`: las huellas son las del bucle.
-    corto = ["--iterations", "4", "--eval-every", "2", "--lote", "3", "--estabilidad-lado", "0"]
+    corto = ["--iterations", "4", "--eval-every", "2", "--lote", "3"]
     procesos = {f"trozos-{m}": lanza(base, raiz / f"trozos-{m}", *corto, "--micro-lote", str(m),
                                      codigo=HUELLAS) for m in (1, 2, 3)}
     procesos["sobreajuste"] = lanza(base, raiz / "sobreajuste", *corto, "--micro-lote", "3",
                                     "--sobreajuste", codigo=HUELLAS)
     procesos["meseta"] = lanza(base, raiz / "meseta", *QSM, "--qsm-datos", str(cosmos), *MESETA,
-                               codigo=forzada([1.0] * 8, FINAL_MESETA, minimos=NRMSE_MESETA))
+                               codigo=forzada(FINAL_MESETA, minimos=NRMSE_MESETA))
     procesos["meseta-y"] = lanza(base, raiz / "meseta-y", *QSM, "--qsm-datos", str(cosmos),
                                  *MESETA_Y, codigo=forzada_psnr(NRMSE_Y, PSNR_Y))
     no_abre = lanza(base, raiz / "no-abre", "--seguimiento", "online", codigo=NO_ABRE)
@@ -1730,7 +1947,7 @@ def nuevas(tmp_path_factory):
     (salidas["meseta-reanudada"], _), = espera(lanza(
         base, reanudada, *QSM, "--qsm-datos", str(cosmos), *MESETA,
         "--reanudar", str(reanudada / "estado-000003.pth"),
-        codigo=forzada([1.0] * 5, FINAL_MESETA[3:], minimos=NRMSE_MESETA[3:])))
+        codigo=forzada(FINAL_MESETA[3:], minimos=NRMSE_MESETA[3:])))
     return {"raiz": raiz, "salidas": salidas, "no_abre": error_no_abre}
 
 
@@ -1741,7 +1958,8 @@ def test_un_lote_en_trozos_desiguales_es_el_mismo_lote(nuevas):
     raiz, salidas = nuevas["raiz"], nuevas["salidas"]
     t = {m: traza(raiz / f"trozos-{m}") for m in (1, 2, 3)}
     for m in (1, 2):
-        np.testing.assert_allclose(t[m][:, :6], t[3][:, :6], rtol=1e-5)
+        # ∂L/∂λ (columna 4) es una suma con cancelación: el orden de suma la mueve ~1e-5.
+        np.testing.assert_allclose(t[m][:, :6], t[3][:, :6], rtol=2e-5)
         np.testing.assert_array_equal(t[m][:, 11:], t[3][:, 11:])
     assert bit_a_bit(t[3][:, 10], t[3][:, 5]) and not np.array_equal(t[2][:, 10], t[2][:, 5])
     assert [h[0] for h in huellas(salidas["trozos-2"])] == ["2", "1"] * 4
@@ -1816,7 +2034,7 @@ def test_paso_meseta_con_psnr():
     assert m["it_mejor"] == m["it_mejor_psnr"] == 2
 
 
-def test_la_evaluacion_qsm_para_si_empeora_con_techo_de_25(monkeypatch):
+def test_la_evaluacion_qsm_para_si_empeora_con_techo(monkeypatch):
     """`evalua_qsm` le pasa al ADMM `tol` = -inf (sin el corte por umbral del autor), la parada
     por NRMSE y el techo de --qsm-max-iter, 25 por defecto; devuelve el NRMSE y el update de cada
     iteración."""
@@ -1833,13 +2051,13 @@ def test_la_evaluacion_qsm_para_si_empeora_con_techo_de_25(monkeypatch):
     assert visto["max_iter"] == 25 and visto["tol"] == -math.inf
     assert visto["subidas_para_cortar"] == train3d.QSM_SUBIDAS == 2
     assert r["nrmse_trayectoria_pct"] == [40.0, 30.0] and r["update_trayectoria"] == [100.0, 9.0]
-    assert train3d.QSM_MAX_ITER == 25
-    assert train3d.opciones().get_default("qsm_max_iter") == 25
+    assert train3d.QSM_MAX_ITER == 100
+    assert train3d.opciones().get_default("qsm_max_iter") == 100
 
 
-def test_qsm_target_std_llega_al_admm_y_al_punto_de_estabilidad(monkeypatch):
-    """--qsm-target-std (0.06 por defecto, el TARGET_STD del oficial) es el `target_std` del ADMM
-    de la evaluación y el del punto donde se mide la estabilidad en QSM."""
+def test_qsm_target_std_llega_al_admm(monkeypatch):
+    """--qsm-target-std es el `target_std` del ADMM de la evaluación (sin pasarlo a `evalua_qsm`,
+    el TARGET_STD del oficial)."""
     visto = []
 
     def admm(denoisers, datos, **kw):
@@ -1852,19 +2070,7 @@ def test_qsm_target_std_llega_al_admm_y_al_punto_de_estabilidad(monkeypatch):
     train3d.evalua_qsm(torch.nn.Linear(1, 1), {}, "cpu", None, 25)
     train3d.evalua_qsm(torch.nn.Linear(1, 1), {}, "cpu", None, 25, 0.25)
     assert visto == [qsm3d.TARGET_STD, 0.25]
-
-    def punto(datos, lado, **kw):
-        visto.append(kw["target_std"])
-        return np.zeros((lado,) * 3, dtype=np.float32)
-
-    monkeypatch.setattr(train3d, "punto_qsm3d", punto)
-    args = train3d.opciones().parse_args(["--out", "x", "--qsm-target-std", "0.25",
-                                          "--estabilidad-lado", "4"])
-    eval_set = [(torch.zeros(1, 8, 8, 8), "v")]
-    train3d.arma_puntos_de_estabilidad(args, eval_set, {"mascara": np.ones((8, 8, 8), bool)},
-                                       torch.device("cpu"))
-    assert visto[-1] == args.qsm_target_std[0] == 0.25
-    assert train3d.opciones().get_default("qsm_target_std") == [qsm3d.TARGET_STD] == [0.06]
+    assert train3d.opciones().get_default("qsm_target_std") == list(train3d.QSM_TARGETS_COSMOS)
     assert "qsm_target_std" in train3d.LIBRES
 
 
@@ -1931,7 +2137,7 @@ def test_online_sin_wandb_listo_sale_antes_de_entrenar(nuevas, tmp_path, capsys,
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(seguimiento, "_hay_credencial", lambda: False)
     with pytest.raises(SystemExit) as salida:
-        train3d.main(["--out", str(tmp_path / "x"), "--seguimiento", "online"])
+        train3d.main(["--out", str(tmp_path / "x"), "--seguimiento", "online", "--meseta", "0"])
     assert salida.value.code == 2
     error = capsys.readouterr().err
     assert "--seguimiento online: " in error and ("wandb login" in error or "uv sync" in error)
@@ -1953,23 +2159,11 @@ def test_load_vnet_carga_un_checkpoint_3d(nuevas):
     assert all(torch.equal(v, guardado[k]) for k, v in modelo.state_dict().items())
 
 
-def test_falta_para_online(monkeypatch):
-    """Lo que `train3d.py` pregunta antes de cargar los datos: sin wandb, `uv sync`; sin
-    credencial, `wandb login`; con las dos cosas, nada."""
-    if HAY_WANDB:
-        monkeypatch.setattr(seguimiento, "_hay_credencial", lambda: False)
-        assert "wandb login" in seguimiento.falta_para_online()
-        monkeypatch.setattr(seguimiento, "_hay_credencial", lambda: True)
-        assert seguimiento.falta_para_online() is None
-    monkeypatch.setattr(seguimiento.importlib.util, "find_spec", lambda nombre: None)
-    assert "uv sync" in seguimiento.falta_para_online()
-
-
-def test_epocas_reanuda_bit_a_bit_y_cambia_el_sorteo(tmp_path):
+def test_epocas_reanuda_bit_a_bit_y_cambia_el_sorteo(corridas, tmp_path):
     """--epocas con lote 1 y 3 volúmenes: 3 iteraciones por época. Cortada en la 5, a mitad de la
     segunda, y reanudada, repite bit a bit la seguida; y su traza no es la de sin épocas, porque
     cambia de qué volumen sale cada parche."""
-    base = [*arma_datos(tmp_path / "datos"), "--lote", "1"]
+    base = [*corridas["base"], "--lote", "1"]
     seguida, sin, cortada = (tmp_path / n for n in ("seguida", "sin", "cortada"))
     (out, _), *_ = espera(lanza(base, seguida, "--epocas", "--guardar-cada", str(N)),
                           lanza(base, sin, "--guardar-cada", str(N)),
@@ -1980,3 +2174,467 @@ def test_epocas_reanuda_bit_a_bit_y_cambia_el_sorteo(tmp_path):
                  "--reanudar", str(cortada / "estado-000005.pth")))
     assert bit_a_bit(traza(seguida), traza(cortada))
     assert not bit_a_bit(traza(seguida), traza(sin))
+
+
+# --- RAMPA, CONTROL EN CALIENTE, TRABADA, CUBOS DE BORDE Y VIGILANTE -------------------------
+
+def test_paso_rampa():
+    """LR/10 al arrancar y ×2 tras cada validación sana hasta LR (la cuarta ya topa). Una ventana
+    con un rebobinado, con más del 5 % de rechazos o con el PSNR a más de 0.3 dB del mejor no
+    sube; un PSNR NaN tampoco. Sin llegar, termina a las RAMPA_VALIDACIONES donde esté."""
+    r = train3d.rampa_nueva(True)
+    assert r["factor"] == train3d.RAMPA_INICIO == 0.1
+    pasos = [train3d.paso_rampa(r, it, 0, 0, 30.0, 30.0) for it in (496, 992, 1488, 1984)]
+    assert pasos == ["sube", "sube", "sube", "fin"] and r["factor"] == 1.0 and not r["activa"]
+    assert train3d.paso_rampa(r, 2480, 0, 0, 30.0, 30.0) == "nada"
+
+    r = train3d.rampa_nueva(True)
+    casos = [(0, 1, 30.0), (1, 1, 30.0), (30, 1, 30.0), (30, 1, 29.6), (30, 1, math.nan),
+             (54, 1, 29.75)]
+    pasos = [train3d.paso_rampa(r, 496 * i, rech, reb, psnr_v, 30.0)
+             for i, (rech, reb, psnr_v) in enumerate(casos, 1)]
+    assert pasos == ["espera", "sube", "espera", "espera", "espera", "sube"]
+    assert r["factor"] == pytest.approx(0.4)
+    for i in range(7, train3d.RAMPA_VALIDACIONES):
+        assert train3d.paso_rampa(r, 496 * i, 54, 2 + i, 30.0, 30.0) == "espera"
+    assert train3d.paso_rampa(r, 496 * 10, 54, 99, 30.0, 30.0) == "agotada"
+    assert not r["activa"] and r["factor"] == pytest.approx(0.4)
+    assert train3d.rampa_nueva(False)["factor"] == 1.0
+
+
+def test_paso_meseta_con_gracia():
+    """En gracia (la rampa o `gracia_hasta`), un récord cuenta y una evaluación sin récord no suma:
+    la meseta no parte ni corta. Al salir de la gracia, la cuenta sigue desde donde estaba."""
+    m = train3d.meseta_nueva()
+    acciones = [train3d.paso_meseta(m, x, it, 1, 1, psnr=y, gracia=True)
+                for it, (x, y) in enumerate([(5.0, 30.0), (6.0, 29.0), (4.0, 29.0), (7.0, 28.0)],
+                                            1)]
+    assert acciones == ["mejora", "gracia", "mejora", "gracia"]
+    assert m["hitos"] == [] and m["sin_mejora"] == 0 and m["mejor"] == 4.0
+    assert m["sin_mejora_psnr"] == 0 and m["mejor_psnr"] == 30.0
+    assert train3d.paso_meseta(m, 7.0, 5, 1, 1, psnr=28.0) == "mitad" and m["hitos"] == [5]
+
+
+def test_aplica_control():
+    """Las claves de control.json: `lr_factor` es absoluto (no acumula), `lr_mitad` es un hito de
+    la meseta en `it − 1`, `disyuntor` apaga el relativo, `guard` lo cambia (null vuelve a
+    --guard) y `gracia_hasta` es una iteración. Lo que no vale y lo desconocido son avisos."""
+    c, hitos = train3d.control_nuevo(), []
+    cambios, avisos = train3d.aplica_control(
+        c, hitos, {"lr_factor": 0.5, "lr_mitad": True, "disyuntor": False, "guard": 20,
+                   "gracia_hasta": 1000, "otra": 1}, 101)
+    assert c == {"lr_factor": 0.5, "disyuntor": False, "guard": 20.0, "gracia_hasta": 1000}
+    assert hitos == [100] and set(cambios) == {"lr_factor", "lr_mitad", "disyuntor", "guard",
+                                               "gracia_hasta"}
+    assert len(avisos) == 1 and "clave desconocida 'otra'" in avisos[0]
+    args = train3d.opciones().parse_args(["--out", "x"])
+    assert train3d.guard_vigente(args, c) == math.inf
+    cambios, avisos = train3d.aplica_control(c, hitos, {"lr_factor": 0.5, "disyuntor": True,
+                                                        "lr_mitad": False}, 102)
+    assert set(cambios) == {"disyuntor"} and hitos == [100] and not avisos
+    assert train3d.guard_vigente(args, c) == 20.0
+    malos = {"lr_factor": -1, "guard": 1.0, "gracia_hasta": 2.5, "disyuntor": "no",
+             "lr_mitad": 1}
+    antes = dict(c)
+    cambios, avisos = train3d.aplica_control(c, hitos, malos, 103)
+    assert not cambios and c == antes and len(avisos) == len(malos) and hitos == [100]
+    assert train3d.aplica_control(c, hitos, {"guard": None, "lr_factor": True}, 104)[0] == {
+        "guard": (20.0, None)}
+    assert train3d.guard_vigente(args, c) == args.guard == train3d.GUARD_3D
+    enorme = json.loads('{"lr_factor": ' + "9" * 400 + ', "gracia_hasta": ' + "9" * 400 + "}")
+    cambios, avisos = train3d.aplica_control(c, hitos, enorme, 105)
+    assert not cambios and len(avisos) == 2
+
+
+CONTROLA = ("import json, sys, train3d\n"
+            "pedidos = {5: {'lr_factor': 0.5, 'lr_mitad': True, 'gracia_hasta': 9, 'otra': 1,\n"
+            "               'guard': 0.5},\n"
+            "           8: {'lr_factor': 1.0, 'disyuntor': False}}\n"
+            "lee = train3d.lee_control\n"
+            "def lee_y_pide(piezas, corrida, it):\n"
+            "    if it in pedidos:\n"
+            "        (piezas.out / 'control.json').write_text(json.dumps(pedidos[it]))\n"
+            "    lee(piezas, corrida, it)\n"
+            "train3d.lee_control = lee_y_pide\n"
+            "train3d.main(sys.argv[1:])\n")
+DISYUNTOR_ESTRICTO = ["--guard", "1", "--guard-ventana", "1", "--guard-seguidos", "100",
+                      "--guard-limpias", "1"]
+
+
+def test_control_json_en_caliente(corridas, tmp_path):
+    """control.json se lee cuando cambia, antes del lr y del disyuntor de esa iteración: el lr de
+    la traza sigue lo pedido, `lr_mitad` se consume (el archivo se reescribe sin ella), cada
+    cambio deja una línea CONTROL:, lo que no vale deja un AVISO y no tumba la corrida, y los
+    cambios van a la entrada siguiente de `history.json` y al estado."""
+    out = tmp_path / "control"
+    (salida, _), = espera(lanza(corridas["base"], out, *DISYUNTOR_ESTRICTO, "--guardar-cada", "1",
+                                codigo=CONTROLA))
+    t = traza(out)
+    lr = train3d.LR
+    esperado = [lr] * 4 + [lr / 4] * 3 + [lr / 2] * 5
+    assert t[:, 11].tolist() == esperado
+    assert t[:7, 8].any() and not t[7:, 8].any()
+    lineas = [l for l in salida.splitlines() if "CONTROL:" in l]
+    assert len(lineas) == 2 and lineas[0].startswith("[     5] CONTROL: lr_factor 1.0 → 0.5")
+    assert "lr 4.00e-04 → 1.00e-04" in lineas[0] and "guard inf" in lineas[1]
+    assert "AVISO: control.json: clave desconocida 'otra'" in salida
+    assert "AVISO: control.json: guard = 0.5 no vale" in salida
+    e5 = estado(out, 5)
+    assert e5["control"] == {"lr_factor": 0.5, "disyuntor": True, "guard": None,
+                             "gracia_hasta": 9}
+    assert e5["meseta"]["hitos"] == [4]
+    assert estado(out, 7)["meseta"]["hitos"] == [4]
+    assert estado(out, 8)["control"]["disyuntor"] is False
+    historia = json.loads((out / "history.json").read_text())
+    eventos = {h["iteration"]: [e["it"] for e in h.get("eventos", [])] for h in historia}
+    assert eventos == {3: [], 6: [5], 9: [8], 12: []}
+    assert json.loads((out / "control.json").read_text()) == {"lr_factor": 1.0,
+                                                               "disyuntor": False}
+    assert json.loads((out / "estado.json").read_text())["control"]["lr_factor"] == 1.0
+
+
+def test_control_json_ilegible_avisa_y_sigue(corridas, tmp_path):
+    """Un control.json que no es JSON, o que no es un objeto, es un AVISO: la corrida sigue con
+    la receta, bit a bit la de sin archivo."""
+    roto = tmp_path / "roto"
+    roto.mkdir()
+    (roto / "control.json").write_text("{lr_factor: 0.5")
+    (salida, _), = espera(lanza(corridas["base"], roto, *VARIANTES["receta"], "--iterations", "2"))
+    assert "control.json no se pudo leer" in salida
+    assert bit_a_bit(traza(corridas["seguida"]["receta"])[:2], traza(roto))
+
+
+def test_carga_adam(tmp_path):
+    """El Adam del archivo entra si sus parámetros son los del modelo; si el archivo no trae
+    `optimizer` o es de otros parámetros, Adam queda nuevo y lo dice."""
+    torch.manual_seed(0)
+    fuente = torch.nn.Linear(2, 1)
+    opt = torch.optim.Adam(fuente.parameters())
+    fuente(torch.ones(1, 2)).sum().backward()
+    opt.step()
+    ruta = tmp_path / "estado.pth"
+    torch.save({"model": fuente.state_dict(), "optimizer": opt.state_dict()}, ruta)
+    nuevo = torch.optim.Adam(torch.nn.Linear(2, 1).parameters())
+    assert train3d.carga_adam(nuevo, str(ruta), torch.device("cpu")) == "Adam del archivo (paso 1)"
+    for a, b in zip(nuevo.state_dict()["state"].values(), opt.state_dict()["state"].values()):
+        assert all(torch.equal(a[k], b[k]) for k in ("exp_avg", "exp_avg_sq", "step"))
+    otro = torch.optim.Adam(torch.nn.Linear(3, 1).parameters())
+    assert "no es el del modelo" in train3d.carga_adam(otro, str(ruta), torch.device("cpu"))
+    assert not otro.state_dict()["state"]
+    torch.save({"model": fuente.state_dict()}, ruta)
+    assert "no trae `optimizer`" in train3d.carga_adam(nuevo, str(ruta), torch.device("cpu"))
+
+
+def test_reentrenar_carga_adam_y_sube_el_lr_en_rampa(corridas, tmp_path):
+    """--pesos desde un estado: Adam del archivo (su paso sigue contando) y el lr en LR/10, que
+    cambia sólo en las validaciones, con el factor que dice cada entrada de `history`. Reanudada
+    a mitad, la rampa viaja en el estado y la corrida es bit a bit la seguida. Sin `optimizer` en
+    el archivo, Adam nuevo; con otra receta (--sigma 30) y --no-rampa --no-pesos-adam, empieza en
+    la iteración 1 con su propia traza."""
+    base = corridas["base"]
+    origen = corridas["reanudada"]["receta", K] / f"estado-{K:06d}.pth"
+    sin_adam = tmp_path / "sin-adam.pth"
+    torch.save({k: v for k, v in torch.load(origen, weights_only=False).items()
+                if k != "optimizer"}, sin_adam)
+    re, corta, nada, solo = (tmp_path / n for n in ("re", "corta", "nada", "solo"))
+    (out_re, _), _, (out_nada, _), (out_solo, _) = espera(
+        lanza(base, re, "--iterations", "7", "--guardar-cada", "3", "--pesos", str(origen)),
+        lanza(base, corta, "--iterations", "6", "--guardar-cada", "3", "--pesos", str(origen)),
+        lanza(base, nada, "--iterations", "3", "--pesos", str(sin_adam)),
+        lanza(base, solo, "--iterations", "3", "--sigma", "30", "--pesos", str(origen),
+              "--no-rampa", "--no-pesos-adam"))
+    assert f"re-entrenar: Adam del archivo (paso {K}); lr en rampa" in out_re
+    assert "re-entrenar: Adam nuevo: el archivo no trae `optimizer`" in out_nada
+    assert "pesos de" in out_solo
+    assert "re-entrenar: Adam nuevo (--no-pesos-adam); sin rampa (--no-rampa)" in out_solo
+    t = traza(re)
+    historia = json.loads((re / "history.json").read_text())
+    factores = {h["iteration"]: h["rampa"]["factor"] for h in historia if "rampa" in h}
+    assert set(factores) == {3, 6, 7}
+    lr = train3d.LR
+    esperado = [lr * 0.1 * 1.0] * 3 + [lr * factores[3] * 1.0] * 3 + [lr * factores[6] * 1.0]
+    assert t[:, 11].tolist() == esperado
+    assert estado(re, 7)["optimizer"]["state"][0]["step"] == K + int((t[:, 8] == 0).sum())
+    assert (traza(solo)[:, 11] == lr).all() and (traza(solo)[:, 13] == 30.0).all()
+    assert (traza(nada)[:, 11] == lr * 0.1).all()
+    espera(lanza(base, corta, "--iterations", "7", "--guardar-cada", "3",
+                 "--reanudar", str(corta / "estado-000006.pth")))
+    assert bit_a_bit(traza(corta), t)
+    assert estado(corta, 7)["rampa"] == estado(re, 7)["rampa"]
+
+
+def test_responde_trabada_y_sondea(capsys):
+    """Dos rebobinados seguidos al mismo respaldo: vuelve al validado (pesos, Adam, efectiva), que
+    pasa a ser el respaldo, parte el lr con un hito de la meseta y arranca el sondeo; al terminar,
+    la ventana son las normas del sondeo (su mediana es la del sondeo). Sin mitades, el lr queda."""
+    torch.manual_seed(0)
+    modelo = torch.nn.Linear(2, 1)
+    opt = torch.optim.Adam(modelo.parameters())
+    perdida = torch.tensor(1.0)
+    args = train3d.opciones().parse_args(["--out", "x"])
+    piezas = SimpleNamespace(args=args, model=modelo, opt=opt, run=None)
+    corrida = train3d.corrida_nueva(1)
+    corrida.escala = [1.0] * args.guard_ventana
+    for it in range(1, 61):
+        train3d.aplica_disyuntor(piezas, corrida, it, False, 1.0, 1.0, 1.0, perdida)
+    corrida.validado = train3d.respalda(modelo, opt, corrida.escala)
+    corrida.it_validado, corrida.efectiva_validado = 60, 55
+    pesos_validados = {k: v.clone() for k, v in modelo.state_dict().items()}
+    with torch.no_grad():
+        modelo.weight.add_(1.0)
+    for it in range(61, 120):
+        train3d.aplica_disyuntor(piezas, corrida, it, False, 1.0, 1.0, 1.0, perdida)
+    assert corrida.it_respaldo == 103
+    it = 120
+    for _ in range(2 * args.guard_seguidos):
+        train3d.aplica_disyuntor(piezas, corrida, it, True, 1e9, 1.0, 1.0, perdida)
+        it += 1
+    assert all(torch.equal(v, pesos_validados[k]) for k, v in modelo.state_dict().items())
+    assert corrida.respaldo is corrida.validado and corrida.it_respaldo == 60
+    assert corrida.descartadas == it - 1 - 55 and corrida.meseta["hitos"] == [it - 1]
+    assert corrida.sondeo == train3d.SONDEO and corrida.trabadas == 1
+    log_txt = capsys.readouterr().out
+    assert log_txt.count("TRABADA") == 1 and "SE DESTRABA (1.ª vez)" in log_txt
+    for k in range(train3d.SONDEO):
+        centro = train3d.sondea(piezas, corrida, it + k, 1000.0 + k)
+    assert corrida.sondeo == 0 and len(corrida.escala) == args.guard_ventana
+    assert centro == float(np.median(corrida.escala)) == 1009.5
+    assert "SONDEO: mediana de 20 lotes 1009.5 (la ventana tenía 1.0)" in capsys.readouterr().out
+    corrida.meseta["hitos"] = [1] * args.meseta_mitades
+    assert "sin mitades" in train3d.mitad_extra(piezas, corrida, 500)
+    assert corrida.meseta["hitos"] == [1] * args.meseta_mitades
+
+
+def test_reanudar_a_mitad_del_sondeo_es_bit_a_bit(corridas, tmp_path):
+    """La corrida "trabada" (TRABADA en la 10, sondeo desde la 11) con validaciones en la 11 y la
+    12, para poder cortarla en la 11 sin una validación de más: el sondeo en curso y sus normas
+    viajan en el estado, y la corrida reanudada es la seguida."""
+    base = corridas["base"]
+    banderas = [*HITOS, *FORZADO, *CIEGO_22, "--eval-every", "11"]
+    seguida, cortada = tmp_path / "seguida", tmp_path / "cortada"
+    espera(lanza(base, seguida, *banderas, "--guardar-cada", "1"),
+           lanza(base, cortada, *banderas, "--iterations", "11", "--guardar-cada", "11"))
+    e11 = estado(cortada, 11)
+    assert e11["trabadas"] == 1 and 0 < e11["sondeo"] < train3d.SONDEO and e11["normas_sondeo"]
+    espera(lanza(base, cortada, *banderas, "--guardar-cada", "12",
+                 "--reanudar", str(cortada / "estado-000011.pth")))
+    assert bit_a_bit(traza(seguida), traza(cortada))
+    a, b = estado(seguida, 12), estado(cortada, 12)
+    for clave in ("args", "horas"):
+        a.pop(clave), b.pop(clave)
+    assert igual(a, b), [k for k in a if not igual(a[k], b[k])]
+
+
+def test_entrena_saltea_el_disyuntor_mientras_sondea():
+    """El sondeo no pasa por `rechaza_lote` ni por `aplica_disyuntor`: no rechaza, no cuenta
+    rechazos seguidos y no rebobina. Y la razón del relativo es la vigente (control.json)."""
+    fuente = inspect.getsource(train3d.entrena)
+    assert "rechazado, centro = True, sondea(piezas, corrida, it, gnorm)" in fuente
+    assert "rebobinado = not sondeando and aplica_disyuntor(" in fuente
+    assert "guard_vigente(args, corrida.control)" in fuente
+    assert fuente.index("lee_control(piezas, corrida, it)") < fuente.index("lr_vigente(")
+
+
+def test_mu_por_sujeto_llega_al_admm(monkeypatch):
+    """La evaluación QSM corre el ADMM con el μ de cada sujeto: COSMOS 0.008 y Sim2 0.0232; en
+    COSMOS, con la máscara del desafío."""
+    visto = []
+
+    def admm(denoisers, datos, **kw):
+        visto.append(kw["mu"])
+        return {"chi": np.zeros(1), "nrmse": [30.0], "x_update": [1.0], "alpha": 2.0,
+                "iteraciones": 1, "motivo": "max_iter", "nrmse_final": 30.0, "nrmse_min": 30.0,
+                "it_min": 0, "k": 1, "segundos": 0.1}
+
+    monkeypatch.setattr(train3d, "admm_wtdv", admm)
+    train3d.evalua_qsm(torch.nn.Linear(1, 1), {}, "cpu", None, 25)
+    train3d.evalua_qsm(torch.nn.Linear(1, 1), {}, "cpu", None, 25, 0.05, train3d.QSM_MU_SIM2)
+    assert visto == [0.008, 0.0232]
+    assert "args.qsm_mu_sim2" in inspect.getsource(train3d.valida_sim2)
+    assert "args.qsm_mu_cosmos" in inspect.getsource(train3d.valida_qsm)
+    assert "carga_qsm(args.qsm_datos, args.qsm_mascara_cosmos)" in inspect.getsource(train3d.main)
+
+
+@pytest.mark.skipif(not (REPO / "datasets/qsm_cosmos/msk.mat").is_file(),
+                    reason="sin datasets/qsm_cosmos con msk.mat")
+def test_cosmos_con_la_mascara_del_desafio():
+    """COSMOS de la evaluación con la máscara del desafío: la del ADMM es `msk.mat`, que es el
+    soporte de χ_COSMOS."""
+    datos = train3d.carga_qsm(str(REPO / "datasets/qsm_cosmos"))
+    assert np.array_equal(datos["mascara"], datos["chi"] != 0)
+
+
+def carga_vigilante():
+    ruta = REPO / "scripts" / "vigila_corrida.py"
+    spec = importlib.util.spec_from_file_location("vigila_corrida", ruta)
+    modulo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(modulo)
+    return modulo
+
+
+LOG_TRABADO = """\
+[  2025/30000] loss=  24.800 lr=4.00e-04 T=0.04900 lambda=0.01000 |g|=453.0 rech=20 reb=1
+[  2027] REBOBINADO a la it 2001 (2 en lo que va) |g|=402
+    ALERTA: rebobinado: 25 rechazos seguidos en la it 2027; vuelve a la it 2001
+[  2068] REBOBINADO a la it 2001 (3 en lo que va) |g|=463
+    ALERTA: TRABADA: dos rebobinados seguidos al respaldo de la it 2001 (en la 2068)
+[  2068] SE DESTRABA (1.ª vez): vuelve al estado de la validación sana de la it 992
+"""
+
+
+def test_el_vigilante_ve_trabada_y_alertas(tmp_path):
+    """El vigilante sale con la primera línea que pide actuar (no con un rebobinado suelto ni con
+    una evaluación normal), con un control.json que no se aplicó, o cuando la unidad deja de estar
+    activa."""
+    v = carga_vigilante()
+    assert v.alerta_en(LOG_TRABADO).startswith("ALERTA: TRABADA: dos rebobinados")
+    assert v.alerta_en("[ 12] REBOBINADO a la it 3\n    ALERTA: rebobinado: 25 rechazos") is None
+    assert v.alerta_en("    qsm Sim2: mejor target 0.058 (29.38 %)") is None
+    assert v.alerta_en("    meseta: 2 evaluaciones QSM sin bajar de 26 %: lr/2 desde la 993, mitad 1 de 5") is None
+    assert v.alerta_en("    meseta: 2 evaluaciones QSM sin bajar de 26 % tras 5 mitades del lr: la corrida se corta en la 4960")
+    assert v.alerta_en("    qsm 0.0175 FALLÓ (OutOfMemoryError: CUDA); el entrenamiento sigue")
+    assert v.alerta_en("    ALERTA: PSNR de validación: 28.00 dB").startswith("ALERTA: PSNR")
+    assert v.alerta_en("[  5] AVISO: control.json: clave desconocida 'x'; se ignora")
+    log_ruta = tmp_path / "salida.log"
+    log_ruta.write_text("arranque\n" + LOG_TRABADO)
+    assert "TRABADA" in v.vigila(log_ruta, "tdv-x", cada=0, posicion=0, activa=lambda u: "active")
+    log_ruta.write_text("[    25/100] loss=1\n")
+    assert v.vigila(log_ruta, "tdv-x", cada=0, posicion=0, activa=lambda u: "inactive") == (
+        "tdv-x: inactive")
+    salida = subprocess.run([sys.executable, str(REPO / "scripts/vigila_corrida.py"),
+                             str(log_ruta), "tdv-no-existe-de-un-test", "--cada", "0.01"],
+                            capture_output=True, text=True, timeout=60, env=ENTORNO)
+    assert salida.returncode == 0 and salida.stdout.startswith("tdv-no-existe-de-un-test:")
+
+
+def test_con_cubos_de_borde_el_ruido_y_la_perdida_van_en_m():
+    """--fraccion-borde: el lote trae la máscara en el canal 1; el ruido va sólo adentro (la
+    entrada afuera es cero, como en el ADMM) y la pérdida sólo mira M. Con T = λ = 0 el esquema
+    devuelve la entrada, así que la pérdida es la suma del ruido al cuadrado en M."""
+    from train import NOISE_SCALE
+    torch.manual_seed(0)
+    args = train3d.opciones().parse_args(["--out", "x", "--lote", "2", "--fraccion-borde", "0.5"])
+    train3d.completa_receta(args)
+    config = train3d.vnet_config3d(0.0, 4)
+    config["lambda"]["init"] = 0.0
+    modelo = VNet3D(config)
+    limpia = torch.rand(2, 1, 8, 8, 8)
+    m = torch.zeros(2, 1, 8, 8, 8)
+    m[:, :, :, :, :5] = 1.0
+    m[1] = 1.0
+    limpia = limpia * m
+    gen = torch.Generator().manual_seed(3)
+    piezas = SimpleNamespace(args=args, model=modelo, device=torch.device("cpu"), tamanos=[1, 1],
+                             opt=torch.optim.Adam(modelo.parameters()), lote_fijo=None,
+                             lotes=iter([torch.cat([limpia, m], 1)]), noise_gen=gen,
+                             mode=train3d.MODES["referencia"], mide_amp=False)
+    copia = torch.Generator().manual_seed(3)
+    perdida = train3d.gradiente_del_lote(piezas, mide_corr=False)[0]
+    ruido = torch.cat([args.sigma / NOISE_SCALE * torch.randn((1, 1, 8, 8, 8), generator=copia)
+                       for _ in range(2)])
+    esperada = (ruido * m).pow(2).flatten(1).sum(1).mean()
+    assert perdida.item() == pytest.approx(esperada.item(), rel=1e-6)
+    assert perdida.item() < ruido.pow(2).flatten(1).sum(1).mean().item()
+
+
+def test_corre_con_cubos_de_borde(corridas, tmp_path):
+    """Una corrida de juguete con --fraccion-borde 0.5: arranca, dice cuántos cubos de borde hay,
+    entrena con la traza finita, y reanudada desde la mitad es bit a bit la seguida."""
+    base = corridas["base"]
+    seguida, cortada = tmp_path / "seguida", tmp_path / "cortada"
+    (salida, _), _ = espera(
+        lanza(base, seguida, "--fraccion-borde", "0.5", "--iterations", "6"),
+        lanza(base, cortada, "--fraccion-borde", "0.5", "--iterations", "3", "--guardar-cada",
+              "3"))
+    assert "cubos de borde: el 50 % de los parches, de 3 volúmenes" in salida
+    assert "cubos de borde 50 %" in salida
+    t = traza(seguida)
+    assert np.isfinite(t[:, :6]).all() and t.shape == (6, train3d.COLUMNAS)
+    espera(lanza(base, cortada, "--fraccion-borde", "0.5", "--iterations", "6",
+                 "--reanudar", str(cortada / "estado-000003.pth")))
+    assert bit_a_bit(traza(seguida), traza(cortada))
+
+
+def test_el_modelo_de_memoria_escala_con_las_features():
+    """Lo de cada vóxel del modelo de MEMORIA escala linealmente con `features`, y con las 32 de
+    la receta las predicciones son las de siempre."""
+    fija = train3d.FIJA
+    for ckpt in (False, True):
+        a32 = train3d.vram_predicha(4, 64, "rapido", ckpt)
+        assert a32 == train3d.vram_predicha(4, 64, "rapido", ckpt, features=32)
+        a48 = train3d.vram_predicha(4, 64, "rapido", ckpt, features=48)
+        assert a48 - fija == pytest.approx(1.5 * (a32 - fija))
+    assert train3d.micro_lote_auto(32, 64, "rapido", False, GIB_5070TI, features=48) == 1
+    assert train3d.micro_lote_auto(32, 64, "rapido", True, GIB_5070TI, features=48) == 5
+
+
+def test_sim2_con_sus_propios_targets(monkeypatch, capsys):
+    """--qsm-target-std-sim2: Sim2 corre el ADMM a sus targets (y COSMOS a los de
+    --qsm-target-std); sin la bandera, a los mismos. Un target menos es un ADMM menos."""
+    visto = []
+
+    def admm(denoisers, datos, **kw):
+        visto.append((datos["sujeto"], kw["target_std"], kw["mu"]))
+        return {"chi": np.zeros(1), "nrmse": [30.0], "x_update": [1.0], "alpha": 2.0,
+                "iteraciones": 1, "motivo": "max_iter", "nrmse_final": 30.0 + kw["target_std"],
+                "nrmse_min": 30.0 + kw["target_std"], "it_min": 1, "k": 1, "segundos": 0.1}
+
+    monkeypatch.setattr(train3d, "admm_wtdv", admm)
+    monkeypatch.setattr(train3d, "metricas_qsm", lambda r, datos: {})
+    p = train3d.opciones()
+    args = p.parse_args(["--out", "x", "--qsm-target-std", "0.015", "0.02", "0.15", "0.35",
+                         "--qsm-target-std-sim2", "0.042", "0.02", "0.15", "0.35"])
+    train3d.completa_receta(args)
+    piezas = SimpleNamespace(args=args, model=torch.nn.Linear(1, 1), device="cpu",
+                             mode={"amp": None})
+    res, mejor = train3d.evalua_targets(piezas, {"sujeto": "cosmos"}, args.qsm_mu_cosmos)
+    assert list(res) == [0.015, 0.02, 0.15, 0.35] and mejor == 0.015
+    res, mejor = train3d.evalua_targets(piezas, {"sujeto": "sim2"}, args.qsm_mu_sim2,
+                                        args.qsm_target_std_sim2)
+    assert list(res) == [0.042, 0.02, 0.15, 0.35] and mejor == 0.02
+    assert [v for v in visto if v[0] == "sim2"][0] == ("sim2", 0.042, 0.0232)
+    assert "piezas.args.qsm_target_std_sim2" in inspect.getsource(train3d.valida_sim2)
+    assert {"qsm_target_std", "qsm_target_std_sim2"} <= train3d.LIBRES
+    sin = p.parse_args(["--out", "x"])
+    assert sin.qsm_target_std_sim2 == list(train3d.QSM_TARGETS_SIM2)
+    repetidos = p.parse_args(["--out", "x", "--qsm-target-std-sim2", "0.02", "0.02",
+                              "--meseta", "0", "--seguimiento", "no"])
+    train3d.completa_receta(repetidos)
+    with pytest.raises(SystemExit):
+        train3d.revisa_banderas(p, repetidos)
+    assert "--qsm-target-std-sim2 [0.02, 0.02]: hay targets repetidos" in capsys.readouterr().err
+
+
+def test_evaluacion_no_lineal_pasa_su_termino_y_su_mu(monkeypatch):
+    """--qsm-datos-modelo nolineal: el ADMM de la evaluación recibe el término no lineal, la
+    fase por ppm de cada sujeto y el μ no lineal de cada uno; sin la bandera, el lineal de
+    siempre, sin esas claves."""
+    visto = []
+
+    def admm(denoisers, datos, **kw):
+        visto.append((datos["sujeto"], kw.get("datos_modelo"), kw.get("fase_por_ppm"), kw["mu"]))
+        return {"chi": np.zeros(1), "nrmse": [30.0], "x_update": [1.0], "alpha": 2.0,
+                "iteraciones": 1, "motivo": "max_iter", "nrmse_final": 30.0,
+                "nrmse_min": 30.0, "it_min": 1, "k": 1, "segundos": 0.1}
+
+    monkeypatch.setattr(train3d, "admm_wtdv", admm)
+    monkeypatch.setattr(train3d, "metricas_qsm", lambda r, datos: {})
+    p = train3d.opciones()
+    for modelo, esperado in (("nolineal", "nolineal"), ("lineal", None)):
+        visto.clear()
+        args = p.parse_args(["--out", "x", "--qsm-datos-modelo", modelo, "--qsm-target-std", "0.06"])
+        train3d.completa_receta(args)
+        piezas = SimpleNamespace(args=args, model=torch.nn.Linear(1, 1), device="cpu",
+                                 mode={"amp": None})
+        train3d.evalua_targets(piezas, {"sujeto": "cosmos"}, args.qsm_mu_cosmos,
+                               fase_por_ppm=train3d.FASE_POR_PPM_COSMOS)
+        train3d.evalua_targets(piezas, {"sujeto": "sim2"}, args.qsm_mu_sim2,
+                               fase_por_ppm=train3d.FASE_POR_PPM_SIM2)
+        fases = ((train3d.FASE_POR_PPM_COSMOS, train3d.FASE_POR_PPM_SIM2) if esperado
+                 else (None, None))
+        mus = ((train3d.QSM_MU_NOLINEAL_COSMOS, train3d.QSM_MU_NOLINEAL_SIM2) if esperado
+               else (train3d.QSM_MU_COSMOS, train3d.QSM_MU_SIM2))
+        assert visto == [("cosmos", esperado, fases[0], mus[0]),
+                         ("sim2", esperado, fases[1], mus[1])]
+    assert "qsm_datos_modelo" in train3d.LIBRES
+    assert train3d.EVALUACION_ANTES["qsm_datos_modelo"] == "lineal"

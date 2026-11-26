@@ -10,7 +10,8 @@ escala no es el mismo operador en el borde del volumen: `ddr/conv3d.py` desenfoc
 (3^3 -> 7^3) y convoluciona sobre la entrada espejada 3 vóxeles; QSM-TDV convoluciona el 3^3 sobre
 la entrada espejada 1 vóxel y después desenfoca la SALIDA espejada 2 vóxeles
 (`operators/convolution.py:211-223`). En el interior dan lo mismo; en una banda junto a cada cara,
-no: ∇R difiere 1.2–3.6 % en las caras del volumen (bitácora, «Hacia QSM-TDV»). Ningún re-pesado
+no: ∇R difiere 1.2–3.6 % en las caras del volumen (docs/porque-del-codigo.md, `a_qsm_tdv.py`).
+Ningún re-pesado
 lo arregla: igualar el interior fija el kernel aprendido, y con ese kernel el borde difiere.
 
 `use_amp` queda en False: con True, QSM-TDV corre la red en float16 dentro de CUDA, y la nuestra se

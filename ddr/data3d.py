@@ -1,16 +1,8 @@
-"""Datos 3D: volúmenes, parches cúbicos con las 48 simetrías del cubo y ruido ciego.
+"""Datos 3D: volúmenes `[D, H, W]`, parches cúbicos con las 48 simetrías del cubo y ruido ciego.
 
-Espejo de `ddr/data.py` para arreglos `[D, H, W]`. Los volúmenes son los `.npy` en float16 y en
-[0, 1] que escribe `datasets/cache_ldm100k3d.py`; los parches salen en float32 `[1, P, P, P]`, así
-que un lote apilado es `[B, 1, P, P, P]`. `add_noise` y `psnr` se reusan de `ddr/data.py`: no
-dependen de la dimensión.
-
-Con `mascaras`, cada parche es un cubo entero dentro del cerebro, a MARGEN_CEREBRO vóxeles o más
-de su borde: las máscaras son las de `datasets/mascaras_ldm100k3d.py`, alineadas vóxel a vóxel con
-los volúmenes cacheados.
-
-Ojo con la reanudación: el parche número `i` depende sólo de `(seed, offset + i)`. Reanudar en la
-iteración k es construir el dataset con `offset = k * lote`, sin guardar estado del muestreo.
+Los volúmenes son los `.npy` float16 en [0, 1] de `datasets/cache_ldm100k3d.py`; un lote de parches
+es `[B, 1, P, P, P]` (`[B, 2, P, P, P]` con cubos de borde: limpia y máscara). El parche `i` depende
+sólo de `(seed, offset + i)`: reanudar en la iteración k es `offset = k * lote`.
 """
 
 from __future__ import annotations
@@ -23,9 +15,10 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from scipy import ndimage
 from torch.utils.data import Dataset
 
-from .data import add_noise, list_images, psnr
+from .data import _filtra, add_noise, list_images, psnr
 
 __all__ = [
     "ORIENTACIONES",
@@ -36,27 +29,32 @@ __all__ = [
     "orienta",
     "add_noise",
     "add_noise_ciego",
+    "cubo_de_borde_valido",
+    "enmascara_cubo",
+    "erosiona_cubo",
+    "esquinas_borde",
     "psnr",
+    "valor_del_borde",
 ]
 
 
-# --- TEJIDO Y RECORTES -----------------------------------------------------------------------
-# Medidos sobre 200 volúmenes de LDM_100k normalizados con `scripts/mide_tejido_ldm100k3d.py`;
-# los números, en el bloque final.
-UMBRAL_TEJIDO = 0.05   # el de `datasets/cache_ldm100k3d.py`: sobre el 5 % de la norma, es tejido
-MIN_TEJIDO = 0.35      # el piso de los cortes 2D: rechaza el 6.5 % de los parches 48^3
-INTENTOS = 12          # los de los cortes 2D: en el peor volumen, P(fallan los 12) = 3e-11
-EVAL_RECORTE = 128     # entra en la caja del tejido de los 200: su mínimo por eje es 144, 195, 144
+# Los números de cada constante, en el bloque final.
+UMBRAL_TEJIDO = 0.05   # el de `datasets/cache_ldm100k3d.py`
+MIN_TEJIDO = 0.35      # fracción mínima de tejido de un parche, como en los cortes 2D
+INTENTOS = 12
+EVAL_RECORTE = 128
+MARGEN_CEREBRO = 1     # el borde de la máscara es incierto en un vóxel
 
-# --- CUBOS DE CEREBRO ------------------------------------------------------------------------
-# Medido el 2026-10-09 sobre 24 sujetos (docs/bitacora.md, «Datos: LDM_100k en 3D»): bloque final.
-MARGEN_CEREBRO = 1     # cubos 48^3 que tocan lo excluido por la de con TTA: 0.3 % con 0, 0.0 con 1
+FUERA_MIN, FUERA_MAX = 0.05, 0.25   # fracción de un cubo de borde fuera de su máscara
+EROSION_BORDE = 5                   # χ de Sim2 sobresale 3–5 vóxeles de su máscara
+INTENTOS_BORDE = 12
+MAX_ESQUINAS_BORDE = 100_000        # por volumen
 
 
 # --- CARGA -----------------------------------------------------------------------------------
 
 def _carga(path: str | Path, dtype: type) -> np.ndarray:
-    """Un `.npy` `[D, H, W]` en `dtype`, sin copiar si ya lo está; otra forma es un error."""
+    """Un `.npy` `[D, H, W]` en `dtype`, sin copiar si ya lo está."""
     a = np.load(path)
     if a.ndim != 3:
         raise ValueError(f"{Path(path).name}: forma {a.shape}, se esperaba [D, H, W]")
@@ -64,21 +62,8 @@ def _carga(path: str | Path, dtype: type) -> np.ndarray:
 
 
 def load_volume(path: str | Path) -> np.ndarray:
-    """Lee un volumen `.npy` (float16 en disco) como float32 `[D, H, W]`."""
+    """Lee un volumen `.npy` como float32 `[D, H, W]`."""
     return _carga(path, np.float32)
-
-
-def _filtra(files: Sequence[str | Path], names: Sequence[str] | None) -> list[Path]:
-    """Restringe `files` a los de `names` (por nombre sin extensión), como `ImageDataset2D`."""
-    files = [Path(f) for f in files]
-    if names is None:
-        return files
-    wanted = {Path(n).stem for n in names}
-    files = [p for p in files if p.stem in wanted]
-    missing = wanted - {p.stem for p in files}
-    if missing:
-        raise FileNotFoundError(f"faltan {len(missing)}: {sorted(missing)[:5]}")
-    return files
 
 
 def _recorte_centrado(tejido: np.ndarray, r: int) -> tuple[slice, slice, slice]:
@@ -102,19 +87,20 @@ def _sumas_cubo(m: np.ndarray, q: int) -> np.ndarray:
             + c[:-q, :-q, q:] + c[:-q, q:, :-q] + c[q:, :-q, :-q] - c[:-q, :-q, :-q])
 
 
+def _grilla(forma: tuple[int, ...], patch: int) -> tuple[tuple[int, int, int], type]:
+    """La grilla de esquinas de un volumen, `n - patch + 1` por eje, y el dtype de sus índices."""
+    grilla = tuple(n - patch + 1 for n in forma)
+    return grilla, np.uint32 if np.prod(grilla, dtype=np.int64) <= 2 ** 32 else np.int64
+
+
 def esquinas_validas(mascara: np.ndarray, patch: int,
                      margen: int = MARGEN_CEREBRO) -> tuple[np.ndarray, tuple[int, int, int]]:
-    """Esquinas de los parches `patch`^3 que quedan a `margen` vóxeles o más del borde de
-    `mascara`: las de los cubos `(patch + 2 margen)`^3 que caen enteros adentro. Devuelve
-    `(índices planos, grilla)`, con la grilla de todas las esquinas del volumen, `n - patch + 1`
-    por eje, y los índices ordenados, en uint32. El borde del volumen cuenta como afuera.
-    """
+    """Esquinas (índices planos ordenados, y la grilla) de los parches `patch`^3 a `margen` vóxeles
+    o más del borde de `mascara`. El borde del volumen cuenta como afuera."""
     mascara = np.asarray(mascara, dtype=bool)
-    grilla = tuple(n - patch + 1 for n in mascara.shape)
-    tipo = np.uint32 if np.prod(grilla, dtype=np.int64) <= 2 ** 32 else np.int64
+    grilla, tipo = _grilla(mascara.shape, patch)
     q = patch + 2 * margen
-    # Las sumas, sólo en la caja de la máscara: 2.7x más rápido que en todo el volumen (0.027
-    # contra 0.072 s en un cerebro, medido el 2026-10-12).
+    # Las sumas, sólo en la caja de la máscara: ~3x más rápido.
     caja = []
     for eje in range(3):
         idx = np.flatnonzero(mascara.any(axis=tuple(a for a in range(3) if a != eje)))
@@ -122,15 +108,63 @@ def esquinas_validas(mascara: np.ndarray, patch: int,
             return np.empty(0, tipo), grilla
         caja.append(slice(int(idx[0]), int(idx[-1]) + 1))
     d, h, w = np.nonzero(_sumas_cubo(mascara[tuple(caja)], q) == q ** 3)
-    # El cubo con margen arranca `margen` antes que el parche.
     esquinas = np.ravel_multi_index((d + caja[0].start + margen, h + caja[1].start + margen,
                                      w + caja[2].start + margen), grilla)
     return esquinas.astype(tipo), grilla
 
 
+# --- CUBOS DE BORDE --------------------------------------------------------------------------
+
+def valor_del_borde(limpia: np.ndarray, mascara: np.ndarray) -> float:
+    """La media de `limpia` en la capa exterior de `mascara` (el borde del recorte no cuenta como
+    afuera)."""
+    capa = mascara & ~ndimage.binary_erosion(mascara, border_value=1)
+    return float(limpia[capa].mean()) if capa.any() else 0.0
+
+
+def esquinas_borde(mascara: np.ndarray, patch: int, fuera_max: float = FUERA_MAX,
+                   maximo: int = MAX_ESQUINAS_BORDE) -> np.ndarray:
+    """Esquinas de los parches que cruzan el borde de `mascara` con a lo sumo `fuera_max` afuera.
+    Si hay más de `maximo`, una de cada ceil(n / maximo), en orden."""
+    mascara = np.asarray(mascara, dtype=bool)
+    _, tipo = _grilla(mascara.shape, patch)
+    total = patch ** 3
+    s = _sumas_cubo(mascara, patch)
+    planos = np.flatnonzero((s >= math.ceil((1 - fuera_max) * total)) & (s < total))
+    if planos.size > maximo:
+        planos = planos[::-(-planos.size // maximo)]
+    return planos.astype(tipo)
+
+
+def erosiona_cubo(mascara: np.ndarray, erosion: int) -> np.ndarray:
+    """La máscara de un cubo erosionada `erosion` vóxeles, con el borde del cubo como adentro; si
+    se vaciara, sin erosionar."""
+    m = np.asarray(mascara, dtype=bool)
+    if erosion > 0:
+        erosionada = ndimage.binary_erosion(m, iterations=erosion, border_value=1)
+        if erosionada.any():
+            return erosionada
+    return m
+
+
+def cubo_de_borde_valido(mascara: np.ndarray) -> bool:
+    """Entre FUERA_MIN y FUERA_MAX de los vóxeles afuera, y la máscara conexa (por caras)."""
+    fuera = 1.0 - float(np.mean(mascara))
+    return FUERA_MIN <= fuera <= FUERA_MAX and ndimage.label(mascara)[1] == 1
+
+
+def enmascara_cubo(limpia: np.ndarray, mascara: np.ndarray,
+                   erosion: int) -> tuple[np.ndarray, np.ndarray]:
+    """Un cubo de borde como lo ve el ADMM: (M·(limpia − c), M) en float32, con M erosionada y c
+    el valor de la limpia en su capa exterior."""
+    m = erosiona_cubo(mascara, erosion)
+    c = valor_del_borde(limpia, m)
+    return ((limpia - c) * m).astype(np.float32), m.astype(np.float32)
+
+
 # --- ORIENTACIONES ---------------------------------------------------------------------------
-# 6 permutaciones de ejes por 8 combinaciones de flips; la 0 es la identidad. Es el análogo de los
-# flips y rotaciones de 90° del paper, que en 2D recorren las 8 simetrías del cuadrado.
+# 6 permutaciones de ejes por 8 combinaciones de flips (la 0, la identidad): el grupo de simetrías
+# del cubo, el análogo 3D de los flips y rotaciones de 90° del paper.
 ORIENTACIONES: list[tuple[tuple[int, ...], tuple[bool, ...]]] = [
     (perm, flips)
     for perm in itertools.permutations(range(3))
@@ -139,10 +173,8 @@ ORIENTACIONES: list[tuple[tuple[int, ...], tuple[bool, ...]]] = [
 
 
 def orienta(vol: np.ndarray, k: int) -> np.ndarray:
-    """La k-ésima de `ORIENTACIONES` sobre los tres últimos ejes: permuta y después invierte.
-
-    Devuelve una vista: `[1, P, P, P]` conserva el eje de canales.
-    """
+    """La k-ésima de `ORIENTACIONES` sobre los tres últimos ejes (permuta y después invierte), como
+    vista."""
     perm, flips = ORIENTACIONES[k]
     n = vol.ndim - 3
     vol = vol.transpose(*range(n), *(n + p for p in perm))
@@ -155,13 +187,9 @@ def orienta(vol: np.ndarray, k: int) -> np.ndarray:
 def add_noise_ciego(y: torch.Tensor, sigma_min: float, sigma_max: float, generator=None,
                     noise_scale: float = 255.0, log: bool = False,
                     fraccion_limpias: float = 0.0) -> tuple[torch.Tensor, torch.Tensor]:
-    """Ruido gaussiano con sigma ~ U(sigma_min, sigma_max) por muestra (eje 0), en las unidades de
-    `add_noise`. Devuelve `(ruidosa, sigmas)`.
-
-    Con `log`, sigma es log-uniforme en [sigma_min, sigma_max] (pide sigma_min > 0). Con
-    `fraccion_limpias` p > 0, cada muestra queda sin ruido (sigma = 0) con probabilidad p. El orden
-    de los sorteos, en el bloque final (RUIDO CIEGO).
-    """
+    """Ruido gaussiano con un sigma por muestra, uniforme (o log-uniforme, con `log`) en
+    [sigma_min, sigma_max], en las unidades de `add_noise`; con `fraccion_limpias` p, cada muestra
+    queda sin ruido con probabilidad p. Devuelve `(ruidosa, sigmas)`."""
     if sigma_min > sigma_max:
         raise ValueError(f"sigma_min {sigma_min} > sigma_max {sigma_max}")
     if log and not sigma_min > 0:
@@ -169,6 +197,7 @@ def add_noise_ciego(y: torch.Tensor, sigma_min: float, sigma_max: float, generat
     if not 0 <= fraccion_limpias < 1:
         raise ValueError(f"fraccion_limpias {fraccion_limpias} tiene que estar en [0, 1)")
     n = y.shape[0]
+    # Orden de los sorteos (fijo): sigmas, limpias, ruido.
     u = torch.rand(n, generator=generator, dtype=y.dtype, device=y.device)
     if log:
         sigmas = torch.exp(math.log(sigma_min) + (math.log(sigma_max) - math.log(sigma_min)) * u)
@@ -185,43 +214,40 @@ def add_noise_ciego(y: torch.Tensor, sigma_min: float, sigma_max: float, generat
 # --- DATASETS --------------------------------------------------------------------------------
 
 class PatchDataset3D(Dataset):
-    """Parches cúbicos al azar con una de las 48 orientaciones: la augmentación del paper, en 3D.
+    """Parches cúbicos al azar con una de las 48 orientaciones; `__len__` es `length`.
 
-    `__len__` es `length`, como en `PatchDataset2D`: un generador de parches con longitud
-    declarada. El ruido no se agrega acá. `signo` y `ganancia` no son del paper: vienen apagados.
-
-    `mascaras`, una por volumen y en su orden (bool, de su misma forma), cambia el criterio: en vez
-    del filtro de tejido, el parche sale de las esquinas de `esquinas_validas`, y un volumen sin
-    ninguna queda fuera del sorteo. Las máscaras se usan al construir y no se guardan: con un
-    generador, cada una se lee y se suelta (2 000 juntas serían ~10 GB).
+    Con `mascaras` (bool, una por volumen), cada parche es un cubo dentro del cerebro; con
+    `fraccion_borde`, esa fracción cruza el borde y todos salen `[2, P, P, P]` (CUBOS DE BORDE).
+    El ruido no se agrega acá.
     """
 
     def __init__(self, files, patch_size=48, length=100_000, seed=0, offset=0, augment=True,
                  min_tejido=MIN_TEJIDO, umbral_tejido=UMBRAL_TEJIDO, intentos=INTENTOS,
-                 signo=False, ganancia=1.0, mascaras: Iterable[np.ndarray] | None = None,
-                 margen_cerebro=MARGEN_CEREBRO, lote_epoca: int | None = None):
+                 signo=False, mascaras: Iterable[np.ndarray] | None = None,
+                 margen_cerebro=MARGEN_CEREBRO, lote_epoca: int | None = None,
+                 fraccion_borde: float = 0.0, erosion_max: int = EROSION_BORDE):
         if intentos < 1:
             raise ValueError(f"intentos = {intentos}: hace falta al menos uno")
-        if ganancia < 1.0:
-            raise ValueError(f"ganancia = {ganancia}: el factor se sortea en [1/g, g], g >= 1")
+        if not 0 <= fraccion_borde <= 1 or (fraccion_borde > 0 and mascaras is None):
+            raise ValueError(f"fraccion_borde = {fraccion_borde:g}: va en [0, 1] y pide "
+                             "`mascaras`")
+        self.fraccion_borde, self.erosion_max = fraccion_borde, erosion_max
         self.patch_size, self.length, self.seed, self.offset = patch_size, length, seed, offset
         self.augment, self.intentos = augment, intentos
         self.min_tejido, self.umbral_tejido = min_tejido, umbral_tejido
-        self.signo, self.ganancia = signo, ganancia
+        self.signo = signo
         self.files = [Path(f) for f in files]
-        # float16 en RAM, la mitad que float32: 9.9 MB de mediana por volumen de LDM_100k
-        # recortado (medido el 2026-10-08 sobre 200).
-        self.volumes = [_carga(f, np.float16) for f in self.files]
+        self.volumes = [_del_disco(f) for f in self.files]   # leídos a pedido (DEL DISCO)
         for f, v in zip(self.files, self.volumes):
             if min(v.shape) < patch_size:
                 raise ValueError(f"{f.name}: volumen {v.shape} menor que el parche {patch_size}")
         self.margen_cerebro = margen_cerebro
         self.esquinas = self.grillas = self.con_esquinas = None
+        self.bordes = self.bits = None
         if mascaras is not None:
             self._indexa(mascaras)
-        # Épocas (`lote_epoca`): una época es una pasada por los volúmenes que se sortean, cada
-        # uno un parche, en el orden de una permutación por época; se cortan los que no completan
-        # un lote. Sin `lote_epoca`, el volumen se sortea con reemplazo, como siempre.
+        # Con `lote_epoca`, cada época recorre los volúmenes en una permutación, un parche por
+        # volumen, cortada a un múltiplo del lote; sin ella, el volumen se sortea con reemplazo.
         candidatos = len(self.volumes) if self.con_esquinas is None else len(self.con_esquinas)
         if lote_epoca is not None and not 1 <= lote_epoca <= candidatos:
             raise ValueError(f"lote_epoca = {lote_epoca}: tiene que estar en [1, {candidatos}]")
@@ -229,8 +255,11 @@ class PatchDataset3D(Dataset):
                                   else candidatos // lote_epoca * lote_epoca)
 
     def _indexa(self, mascaras: Iterable[np.ndarray]) -> None:
-        """Las esquinas válidas de cada volumen, y los volúmenes que tienen alguna."""
+        """Las esquinas válidas de cada volumen, y los volúmenes que tienen alguna. Las máscaras
+        no se guardan (salvo en bits, con cubos de borde): 2 000 juntas serían ~10 GB."""
         self.esquinas, self.grillas = [], []
+        if self.fraccion_borde > 0:
+            self.bordes, self.bits = [], []
         for k, m in enumerate(mascaras):
             if k == len(self.files):
                 raise ValueError(f"más máscaras que volúmenes ({len(self.files)})")
@@ -241,15 +270,20 @@ class PatchDataset3D(Dataset):
             esquinas, grilla = esquinas_validas(m, self.patch_size, self.margen_cerebro)
             self.esquinas.append(esquinas)
             self.grillas.append(grilla)
+            if self.fraccion_borde > 0:
+                self.bordes.append(esquinas_borde(m, self.patch_size))
+                self.bits.append(np.packbits(m, axis=-1))
         if len(self.esquinas) != len(self.files):
             raise ValueError(f"{len(self.esquinas)} máscaras para {len(self.files)} volúmenes")
-        self.con_esquinas = [k for k, e in enumerate(self.esquinas) if e.size]
+        # Con cubos de borde, un volumen sin cubos de adentro entra igual y da sólo de borde.
+        self.con_esquinas = [k for k, e in enumerate(self.esquinas)
+                             if e.size or (self.bordes is not None and self.bordes[k].size)]
         lado = self.patch_size + 2 * self.margen_cerebro
         if not self.con_esquinas:
             raise ValueError(f"ningún volumen de {len(self.files)} tiene un cubo de {lado}^3 "
                              f"(parche {self.patch_size}^3 y margen {self.margen_cerebro}) entero "
                              "dentro de su máscara")
-        sin = [f.name for f, e in zip(self.files, self.esquinas) if not e.size]
+        sin = [f.name for k, f in enumerate(self.files) if k not in self.con_esquinas]
         if sin:
             warnings.warn(f"{len(sin)} de {len(self.files)} volúmenes sin un cubo de {lado}^3 "
                           f"dentro de su máscara quedan fuera del sorteo: {sin[:5]}", stacklevel=3)
@@ -263,55 +297,82 @@ class PatchDataset3D(Dataset):
 
     def _volumen_de(self, muestra: int, rng: np.random.Generator, n: int) -> int:
         """Cuál de los `n` candidatos da la muestra global `muestra`: al azar con reemplazo o, con
-        épocas, el lugar `muestra % P` de la permutación de su época (sin reemplazo)."""
+        épocas, su lugar en la permutación de su época."""
         if self.parches_por_epoca is None:
             return int(rng.integers(n))
         epoca, lugar = divmod(muestra, self.parches_por_epoca)
         return int(np.random.default_rng((self.seed, epoca, 1)).permutation(n)[lugar])
 
     def __getitem__(self, index: int) -> torch.Tensor:
-        # Semilla por índice GLOBAL: el parche `offset + index` es siempre el mismo, sin estado
-        # compartido entre workers ni entre una corrida y su reanudación.
+        # Semilla por índice global: sin estado compartido entre workers ni al reanudar. El orden
+        # de los sorteos fija los parches (bloque final, SORTEOS).
         rng = np.random.default_rng((self.seed, self.offset + index))
         size = self.patch_size
         if self.esquinas is None:
             vol = self.volumes[self._volumen_de(self.offset + index, rng, len(self.volumes))]
-            # Tope de intentos: si ninguno pasa queda el último, así que nunca cuelga.
-            for _ in range(self.intentos):
+            for _ in range(self.intentos):   # si ninguno pasa, queda el último
                 d, h, w = (int(rng.integers(n - size + 1)) for n in vol.shape)
                 patch = vol[d:d + size, h:h + size, w:w + size]
                 if (patch > self.umbral_tejido).mean() >= self.min_tejido:
                     break
         else:
-            # Sin intentos ni filtro de tejido: toda esquina de la lista es un cubo de cerebro.
             k = self.con_esquinas[self._volumen_de(self.offset + index, rng,
                                                    len(self.con_esquinas))]
+            de_borde = self.fraccion_borde > 0 and (
+                (rng.random() < self.fraccion_borde and self.bordes[k].size > 0)
+                or self.esquinas[k].size == 0)
+            if de_borde:
+                (d, h, w), m, _ = self.cubo_de_borde(k, rng)
+                return self._con_mascara(self.volumes[k][d:d + size, h:h + size, w:w + size],
+                                         m, rng)
             esquinas = self.esquinas[k]
             plano = int(esquinas[rng.integers(len(esquinas))])
             d, h, w = (int(i) for i in np.unravel_index(plano, self.grillas[k]))
             patch = self.volumes[k][d:d + size, h:h + size, w:w + size]
+            if self.fraccion_borde > 0:
+                return self._con_mascara(patch, None, rng)
 
         if self.augment:
             patch = orienta(patch, int(rng.integers(len(ORIENTACIONES))))
         patch = np.ascontiguousarray(patch, dtype=np.float32)
-
-        # La intensidad va al final: prenderla no cambia qué parche ni qué orientación salen.
         if self.signo and rng.random() < 0.5:
             patch *= -1.0
-        if self.ganancia > 1.0:
-            log_g = float(np.log(self.ganancia))
-            patch *= float(np.exp(rng.uniform(-log_g, log_g)))
         return torch.from_numpy(patch)[None]
+
+    def cubo_de_borde(self, k: int, rng: np.random.Generator):
+        """Sortea (esquina, erosión) del volumen `k` hasta un cubo de borde válido, a lo sumo
+        INTENTOS_BORDE veces (si no, el último). Devuelve (esquina, máscara, intentos)."""
+        size, esquinas = self.patch_size, self.bordes[k]
+        for intento in range(1, INTENTOS_BORDE + 1):
+            plano = int(esquinas[rng.integers(len(esquinas))])
+            d, h, w = (int(i) for i in np.unravel_index(plano, self.grillas[k]))
+            m = np.unpackbits(self.bits[k][d:d + size, h:h + size], axis=-1)[..., w:w + size]
+            m = erosiona_cubo(m.astype(bool), int(rng.integers(self.erosion_max + 1)))
+            if cubo_de_borde_valido(m):
+                break
+        return (d, h, w), m, intento
+
+    def _con_mascara(self, patch: np.ndarray, m: np.ndarray | None,
+                     rng: np.random.Generator) -> torch.Tensor:
+        """`[2, P, P, P]`: la limpia y la máscara. Uno de adentro (`m` None) sale con la máscara
+        en 1 y sin tocar; uno de borde, como lo ve el ADMM (`enmascara_cubo`)."""
+        m = np.ones((self.patch_size,) * 3, bool) if m is None else m
+        par = np.stack([patch.astype(np.float32), m.astype(np.float32)])
+        if self.augment:
+            par = orienta(par, int(rng.integers(len(ORIENTACIONES))))
+        par = np.ascontiguousarray(par, dtype=np.float32)
+        if self.signo and rng.random() < 0.5:
+            par[0] *= -1.0
+        if not par[1].all():
+            par[0], par[1] = enmascara_cubo(par[0], par[1] > 0, 0)
+        return torch.from_numpy(par)
 
 
 class VolumeDataset3D(Dataset):
-    """Volúmenes de evaluación: un recorte FIJO de `recorte`^3 centrado en la caja del tejido.
+    """Volúmenes de evaluación: un recorte fijo de `recorte`^3 centrado en la caja del tejido.
 
-    `names` restringe a la lista de evaluación, como en `ImageDataset2D`. Un volumen menor que el
-    recorte en algún eje es un error, no se rellena: el PSNR se mediría sobre ceros inventados.
-    Con `mascaras`, la carpeta de las máscaras de cerebro (`<sujeto>.npy`, alineadas con el
-    volumen), `cerebro` guarda cada una recortada con la misma ventana; sin ella, None. Una que
-    falta es un error: quien la pasa ya verificó que están todas.
+    Con `mascaras` (carpeta de `<sujeto>.npy`), `cerebro` guarda la máscara de cada uno con la
+    misma ventana. Un volumen menor que el recorte es un error: no se rellena.
     """
 
     def __init__(self, files, recorte=EVAL_RECORTE, umbral_tejido=UMBRAL_TEJIDO,
@@ -342,95 +403,67 @@ class VolumeDataset3D(Dataset):
     def __getitem__(self, index: int):
         return torch.from_numpy(self.recortes[index])[None], self.files[index].stem
 
+
+def _del_disco(path: str | Path) -> np.ndarray:
+    """Un `.npy` float16 `[D, H, W]` mapeado del disco, de sólo lectura, sin dejar un descriptor
+    abierto; en otro tipo, en RAM y convertido a float16, como `_carga` (DEL DISCO)."""
+    import mmap
+    with open(path, "rb") as f:
+        version = np.lib.format.read_magic(f)
+        lee = (np.lib.format.read_array_header_1_0 if version == (1, 0)
+               else np.lib.format.read_array_header_2_0)
+        forma, fortran, tipo = lee(f)
+        if tipo != np.float16 or len(forma) != 3:
+            return _carga(path, np.float16)
+        inicio = f.tell()
+        mapa = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ, trackfd=False)
+    # La cache sale en orden de Fortran, el del NIfTI: `np.load` la deja así también en RAM.
+    return np.frombuffer(mapa, np.float16, math.prod(forma), inicio).reshape(
+        forma, order="F" if fortran else "C")
+
 '''
 # --- TEJIDO Y RECORTES -----------------------------------------------------------------------
-# Un vóxel es tejido si supera UMBRAL_TEJIDO = 0.05 de la norma, la misma definición que
-# `datasets/cache_ldm100k3d.py` usa para recortar.
-# Medido el 2026-10-08 sobre 200 volúmenes de LDM_100k sorteados (semilla 20261008), normalizados
-# por el percentil 99.5 y recortados a la caja del tejido con MARGEN = 4 (el de la cache), con
-# `scripts/mide_tejido_ldm100k3d.py`:
-#   - el 38–51 % de los vóxeles crudos (p1–p99) vale exactamente 0, y fuera de la caja el p99
-#     normalizado es 0.0098: lo que queda afuera es aire.
-#   - la caja mide 144–160 x 195–223 x 144–154 y toca el borde del campo en el eje 2 en los 200:
-#     con cráneo, la cabeza llena el volumen, y el recorte ahorra poco (9.9 MB de mediana en
-#     float16 contra 10.9 MB enteros). 2 000 volúmenes son ~19 GB en RAM; 8 000, ~78 GB: no
-#     entran en los 62 GB de la máquina.
-#   - un parche 48^3 sorteado uniforme tiene una fracción de tejido de mediana 0.90, p10 0.44 y
-#     p1 0.12. MIN_TEJIDO = 0.35 rechaza el 6.5 % (el peor volumen, el 13.2 %); con INTENTOS = 12
-#     la probabilidad de que fallen todos es ≤ 3e-11 por parche, y entonces sale el último.
-# El filtro no es del paper: en BSDS todo parche tiene contenido, y acá un tercio del cubo puede
-# ser aire. Es el análogo del 35 % que los cortes 2D ya exigían.
-# EVAL_RECORTE = 128: 2.1 M vóxeles; a 2.26 µs/vóxel (`rapido`, forward + backward, cota del
-# forward solo) son ≤ 4.8 s por volumen. Entra en la caja de los 200 medidos, así que en ellos el
-# recorte centrado no toca el margen ni el borde del campo.
-
----------------------------------------------------------------------------------------------------
+# Medido sobre 200 volúmenes de LDM_100k normalizados:
+# MIN_TEJIDO = 0.35 rechaza el 6.5 % de los parches 48^3 (el peor volumen, 13.2 %), y con
+# INTENTOS = 12 que fallen todos tiene probabilidad ≤ 3e-11. El filtro no es del paper: acá un
+# tercio del cubo puede ser aire. EVAL_RECORTE = 128 entra en la caja del tejido de los 200
+# (mínimo 144, 195, 144 por eje), así que el recorte centrado no toca el borde del campo.
 
 # --- CUBOS DE CEREBRO ------------------------------------------------------------------------
-# LDM_100k no está skull-stripped: con el filtro de tejido, de los parches 48^3 que pasan sólo el
-# 4.0 % [2.8–6.2] cae entero en el cerebro, y el parche medio es 60 % cerebro; el resto es cráneo,
-# cuero cabelludo, aire y LCR externo (docs/bitacora.md, «Datos: LDM_100k en 3D», n = 24). Con
-# `mascaras` el parche sale entero del cerebro. La máscara es deepbet ∩ HD-BET sin TTA, con huecos
-# rellenos (por qué la intersección, en `datasets/mascaras_ldm100k3d.py`).
-# Una esquina c es válida si el cubo (P + 2·MARGEN_CEREBRO)^3 que arranca en c − MARGEN_CEREBRO
-# cae entero en la máscara, con el borde del volumen como afuera: el parche queda a
-# MARGEN_CEREBRO vóxeles o más del borde del cerebro. Se cuenta con una suma acumulada 3D sobre la
-# caja de la máscara, como `sumas_cubo` de scripts/cobertura_cubos_cerebro.py, y
-# `tests/test_data3d.py` lo compara con la definición, esquina por esquina.
-# MARGEN_CEREBRO = 1 porque el borde de la máscara es incierto en un vóxel: HD-BET sin TTA y con
-# TTA difieren en una cáscara de 1–1.4 mm (p99 de la distancia, mediana sobre 24). Con margen 0,
-# el 0.3 % [0.1–1.7] de los cubos 48^3 de esta máscara toca algo que la versión con TTA deja
-# afuera; con 1, el 0.0 % [0.0–0.3]. Con 2 se pierde otro 22 % de esquinas y la franja cubierta
-# baja de 18.5 a 8.6 % (medido el 2026-10-09).
-# Qué cubre, con e = 1 y la máscara con TTA (n = 24, misma medición): a 48^3, el 66.3 % [60.5–71.8]
-# del cerebro y el 18.5 % [14.5–22.7] de la franja cortical (≤ 6 mm del borde, el 27.8 % del
-# cerebro), con ~60 000 esquinas por cerebro; a 32^3, el 80.1 % y el 38.1 %, con ~250 000. Los
-# cubos que entran se juntan en el centro: con 32^3, sólo el 0.25 % de lo que ve el entrenamiento
-# cae en la franja. Sin TTA hay 9 % menos esquinas a 48^3 (54 850 de mediana; 54 854 en los 12 de
-# evaluación, medido el 2026-10-12).
-# Un volumen sin esquinas queda fuera del sorteo, con un aviso. Las esquinas quedan como índices
-# planos uint32 (~0.2 MB por volumen a 48^3) y la máscara se descarta; leerla y contarlas cuesta
-# 0.06 s por volumen (medido el 2026-10-12 sobre los 12 de evaluación, CPU).
+# LDM_100k no está skull-stripped: sin `mascaras`, sólo el 4 % de los parches cae entero en el
+# cerebro. La máscara es deepbet ∩ HD-BET sin TTA (`datasets/mascaras_ldm100k3d.py`). Una esquina
+# es válida si el cubo (P + 2·MARGEN_CEREBRO)^3 que la rodea cae entero en la máscara (suma
+# acumulada 3D; `tests/test_data3d.py` lo compara con la definición). MARGEN_CEREBRO = 1: HD-BET
+# con y sin TTA difieren en ~1 vóxel; con 0, el 0.3 % de los cubos 48^3 toca lo que la de TTA
+# excluye, con 1, el 0.0 %, y con 2 se pierde otro 22 % de esquinas (docs/porque-del-codigo.md,
+# MÁSCARA DE CEREBRO).
 
----------------------------------------------------------------------------------------------------
+# --- CUBOS DE BORDE --------------------------------------------------------------------------
+# Un cubo de borde es la entrada del ADMM en chico: M·(limpia − c) + M·ruido, con c el valor de
+# la limpia en la capa exterior de M (el mismo que centra la validación) y la pérdida sólo en M
+# (el ruido y la pérdida, en `train3d.py`). M es la del cerebro erosionada al azar 0–EROSION_BORDE
+# vóxeles. Las candidatas son las esquinas con algo afuera y a lo sumo FUERA_MAX sin erosionar (la
+# erosión sólo agrega afuera); se guardan como mucho MAX_ESQUINAS_BORDE. La máscara viaja
+# empaquetada en bits en el último eje (~0.6 MB por volumen). Detalle y mediciones:
+# docs/porque-del-codigo.md, CUBOS DE BORDE.
 
-# --- ORIENTACIONES ---------------------------------------------------------------------------
-# Las 48 forman el grupo de simetrías del cubo (octaédrico completo, con reflexiones): componer dos
-# da otra de la lista, y un sorteo uniforme de k recorre el grupo de manera uniforme, igual que en
-# 2D las 16 combinaciones de dos flips y cuatro rotaciones cubren cada una de las 8 dos veces. Los
-# volúmenes son isotrópicos (1 mm), así que permutar ejes no estira nada. `orienta` permuta y
-# después invierte; el orden inverso daría el mismo grupo con otra numeración.
+# --- SORTEOS ---------------------------------------------------------------------------------
+# Orden en `PatchDataset3D.__getitem__`, del generador `(seed, offset + index)`: 1. el volumen;
+# 2. la esquina (sin máscaras, tres enteros por intento; con ellas, un índice de su lista);
+# 3. la orientación, si `augment`; 4. el signo, si `signo`. Con `fraccion_borde` > 0 va un sorteo
+# más entre 1 y 2 (¿de borde?), y en los de borde 2 son pares (esquina, erosión). Los aumentos de
+# intensidad van al final para que prenderlos no cambie la geometría. Sin las opciones el flujo
+# es bit a bit el mismo: `tests/test_data3d.py` lo fija con el sha256 de 50 parches.
+# En `add_noise_ciego` el sorteo de los sigmas va antes que el ruido: con sigma_min == sigma_max
+# el ruido NO es el de `add_noise`.
 
----------------------------------------------------------------------------------------------------
-
-# --- DATASETS --------------------------------------------------------------------------------
-# Orden de los sorteos de `PatchDataset3D.__getitem__`, del generador `(seed, offset + index)`:
-#   1. el volumen;  2. tres enteros por intento (esquina d, h, w);  3. la orientación, si
-#   `augment`;  4. el signo, si `signo`;  5. el factor log-uniforme en [1/g, g], si `ganancia` > 1.
-# Con `mascaras`, 1 y 2 son otros: el volumen, uniforme entre los que tienen esquinas, y un
-# índice de su lista de esquinas válidas; 3 a 5 siguen igual y en el mismo orden. Sin `mascaras`
-# el flujo no depende de ellas, bit a bit: `tests/test_data3d.py` lo fija con el sha256 de 50
-# parches en tres configuraciones.
-# Los aumentos de intensidad van al final para que prenderlos no cambie la geometría: un brazo con
-# `signo` ve los mismos parches que su control, multiplicados por ±1. Que la semilla sea del índice
-# global hace que reanudar sea pasar `offset = it * lote` y que un worker no dependa de otro.
-# `VolumeDataset3D` guarda los recortes en float32 (12 de 128^3 son 100 MB) y la caja del tejido se
-# recalcula sobre el volumen cacheado, que ya está recortado a la caja con margen: su centro es el
-# de la cabeza, no el del campo de visión. Con `mascaras`, la de cerebro sale de la MISMA ventana,
-# que sale del tejido y no de la máscara: el recorte es el mismo con y sin ella, y su PSNR
-# también (test). Es la región que ve el entrenamiento con --mascara-cerebro, que
-# no ve cráneo ni aire, mientras el recorte entero sí los tiene.
-
----------------------------------------------------------------------------------------------------
-
-# --- RUIDO CIEGO -----------------------------------------------------------------------------
-# Un sigma por parche en [sigma_min, sigma_max], en niveles de 8 bits como `add_noise`: U(0, 55)
-# es la convención de DnCNN-B. Con `log`, log-uniforme: cada octava de σ recibe la misma cantidad
-# de parches, en vez de que los σ chicos sean raros. Busca un regularizador para todo el rango en
-# vez de uno por sigma. No quita el `alpha` del ADMM-QSM: la red no es escala-equivariante y α se
-# elige por checkpoint (AGENTS.md, «Lo que ya se sabe»).
-# Del mismo generador salen primero los sigmas, después (con p > 0) el sorteo de las limpias y al
-# final el ruido: con `sigma_min == sigma_max` el ruido NO es el de `add_noise` con ese sigma,
-# porque el sorteo de los sigmas va antes. Como `add_noise`, se sortea en CPU con el generador de
-# la corrida.
+# --- DEL DISCO -------------------------------------------------------------------------------
+# En RAM, un volumen de la cache ocupa ~10 MB y su índice ~1.2 MB (esquinas 0.22, de borde 0.35,
+# bits 0.64): 2 000 son ~22 GB y 8 000, ~90 GB. Del disco, la RAM es el índice (8 000: ~9.4 GB)
+# y los volúmenes quedan en la caché de páginas del sistema mientras quepan; los workers del
+# DataLoader (fork) comparten las dos. Un parche 48^3 cuesta 0.27 ms en RAM, 0.75 ms del disco con
+# la caché tibia y 2.6 ms en frío (NVMe, en la máquina del autor, 2026-11-25): un lote de 48, a lo
+# sumo ~0.13 s contra ~31 s de la iteración. Los parches son bit a bit los mismos (el sha256 de
+# `tests/test_data3d.py`). Sin descriptor: `np.load(mmap_mode="r")` deja uno abierto por archivo,
+# y 8 000 pasan el límite de 1 024 que pone systemd a una unidad (`trackfd=False`, Python 3.13).
 '''

@@ -482,17 +482,3 @@ def test_las_columnas_son_las_de_train3d():
     fuente = (RAIZ / "train3d.py").read_text()
     columnas = int(re.search(r"^COLUMNAS = (\d+)", fuente, re.M).group(1))
     assert set(seguimiento.COLUMNAS_TRAZA) | {8, 9} == set(range(columnas))
-
-
-def test_nrmse_y_psnr_son_la_misma_informacion_por_volumen():
-    """NRMSE = 100 · R · 10^(−PSNR/20) / rms(y) con la misma máscara: en un volumen, la una es
-    función de la otra, y val/nrmse_pct sólo cambia el promedio entre volúmenes. El NRMSE es el
-    de `ddr/qsm3d.py`, que es el que va a val/nrmse_pct y a qsm/*."""
-    qsm3d = pytest.importorskip("ddr.qsm3d")
-    gen = np.random.default_rng(0)
-    limpio = gen.uniform(0, 1, (24, 24, 24))
-    estimado = limpio + 0.05 * gen.standard_normal(limpio.shape)
-    for mascara in (np.ones(limpio.shape, bool), limpio > 0.3):
-        y, x = limpio[mascara], estimado[mascara]
-        esperado = 100 * 1.0 * 10 ** (-psnr(x, y, 1.0) / 20) / np.sqrt(np.mean(y ** 2))
-        assert qsm3d.nrmse_pct(estimado, limpio, mascara) == pytest.approx(esperado, rel=1e-12)

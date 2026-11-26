@@ -1,1039 +1,955 @@
-# El porqué del código
-
-El porqué de cada constante y de cada decisión de `train3d.py`, `ddr/qsm3d.py` y la parte de
-`train.py` que hereda el 3D, por secciones. El código las cita por nombre («MESETA», «MEMORIA»):
-una sección se busca con `grep -n '^### <NOMBRE>' docs/porque-del-codigo.md`. El estado y las
-decisiones de la corrida larga están en la [bitácora](bitacora.md).
-
-## train3d.py
-
-### BUCLE
-
-El de `train.py`, repartido en funciones con nombre. `main` arma la corrida en pasos
-(`revisa_banderas`, `elige_micro_lote`, `lee_estado`, `prepara_backend`, `arma_modelo`,
-`arma_entrenamiento`, `arma_validacion`, `arma_puntos_de_estabilidad`, `prepara_salida`,
-`imprime_arranque`, `abre_seguimiento`, `restaura_generadores`); lo que se arma una vez va en
-`piezas` y las cuentas que cambian y viajan en el estado, en `corrida` (`corrida_nueva`). Después
-llama a `entrena`, que en cada iteración:
-
-- fija el lr con `lr_en` (CALENDARIO DEL LR);
-- hace forward y backward del lote, micro-lote por micro-lote (`gradiente_del_lote`);
-- deja que `rechaza_lote` decida si hay paso de Adam, re-proyecta (`project_`) y, con
-  `aplica_disyuntor`, rebobina o refresca el respaldo;
-- escribe una fila de traza; cada `--log-every`, la línea de log (`registra_progreso`); cada
-  `--eval-every` y en la última, valida (`valida`: denoising y, con la cadencia de
-  `--eval-qsm-cada`, estabilidad y QSM); cada `--guardar-cada`, en la última y en un corte,
-  escribe el estado (`guarda_estado`).
-
-Al final, `cierra` escribe `estado.json`. Respecto de `train.py`, cuatro diferencias:
-
-1. Parches de `PATCH_SIZE`³ de `ddr.data3d.PatchDataset3D`, con al menos 35 % de tejido
-   (`MIN_TEJIDO`; o, con `--mascara-cerebro`, cubos enteros dentro del cerebro) y una de las 48
-   simetrías del cubo, partidos en ceil(`--lote` / `--micro-lote`) trozos casi iguales. El
-   micro-lote lo elige la memoria (MEMORIA y MICRO-LOTES). Sin `--epocas`, cada parche sale de
-   un volumen al azar, con reemplazo. Con `--epocas`, una época es una pasada por los volúmenes
-   (con `--mascara-cerebro`, los que tienen cubos), un parche de cada uno en el orden de una
-   permutación por época, sin los que no completan un lote: con la lista de 1 000, 992 parches
-   y 31 iteraciones. `lotes_por_epoca` arma un DataLoader por época, y reanudar a mitad de época
-   empieza por lo que falta (`test_epocas_reanuda_bit_a_bit_y_cambia_el_sorteo`).
-2. El lr no lo lleva un scheduler: `lr_en(it, hitos)` lo fija al principio de cada iteración, con
-   los hitos de `--meseta` sumados (MESETA).
-3. El disyuntor va con razón 10, sin cota absoluta y con el respaldo refrescado cada 50 sólo con
-   el relativo armado (DISYUNTOR EN 3D).
-4. `--guardar-cada` escribe el estado completo, y `--reanudar` sigue desde ahí bit a bit con el
-   mismo micro-lote (REANUDACIÓN).
-
-Y tres agregados que no tocan la aritmética (test): el seguimiento en W&B (SEGUIMIENTO), la
-evaluación QSM (EVALUACIÓN QSM) y el número de estabilidad (ESTABILIDAD). Tampoco la tocan la
-evaluación en Sim2 (`--qsm-sim2`, EVALUACIÓN QSM) y la validación a otros SNR (`--val-snr`,
-RUIDO CIEGO Y AUMENTOS): no usan los generadores del entrenamiento y están en `LIBRES`, aunque
-no tienen test de traza propio. Como en `train.py`, el bucle no corta ni por NaN, ni por
-rechazos, ni por un fallo de W&B, del ADMM o de la estabilidad.
-El único `break` de `entrena` es el de `--meseta`, apagada por defecto, y el corte queda escrito
-en `estado.json` (`test_el_bucle_corta_solo_por_meseta`). Una corrida terminó si su `estado.json`
-dice `"terminada": true`. `--sobreajuste` cambia los datos para la prueba de sobreajuste
-(SOBREAJUSTE).
-
-Una falla de la validación de denoising sí corta la corrida: `valida_denoising` no tiene `try`, a
-diferencia de la estabilidad y el ADMM (bitácora, «Abierto»).
-
-### RECETA 3D
-
-Lo que no cambia se importa de `train.py`, como los mismos objetos: `LR`, `BETAS`, `SIGMA`,
-`STEPS`, la arquitectura (tres macro-bloques de tres escalas), `T_INIT` = 8·δ_Adam,
-`LAMBDA_INIT`, el disyuntor y los modos. También lo que acá no se usa (`SCALES`,
-`MACRO_BLOCKS`, `DELTA_ADAM`), porque los tests verifican que la receta sea esa. Lo que cambia,
-con su procedencia:
-
-- **`PATCH_SIZE = 48`:** 48³ × 4 es el menor costo por vóxel de la grilla medida en `rapido` en
-  la 5070 Ti (2026-10-08): 2.26 µs, contra 2.77 a 32³ × 4 y 2.36 a 64³ × 1; 64³ × 2 no entra en
-  16 GB.
-- **`LOTE = 32`:** el «mini batch size of 32» del paper (sec. 5.1), decisión del autor del
-  2026-10-09.
-- **`MICRO_LOTE = "auto"`:** el que parte `LOTE` en menos trozos y entra en `--vram-gb`
-  (MICRO-LOTES).
-- **`ITERACIONES_TANDA = 40 000`:** el tronco de un piloto de tronco y ramas que no se lanzó.
-- **`GUARDAR_CADA = 10 000`:** los puntos de rama de ese piloto: 10 000, 20 000 y 30 000.
-
-Y lo que hay detrás de cada uno:
-
-- **`LOTE` es el mismo número de parches, no el mismo contenido:** 32 × 48³ = 3.54 M vóxeles por
-  paso, 4.3× los 830 k valores de 32 × 93² × 3 en BSDS color. El paper no tiene versión 3D, así
-  que ningún lote 3D es «el del paper»; igualar los valores de BSDS pediría ~8 parches (885 k).
-  Cuál entrena mejor por hora no está medido: las columnas 5 y 10 de la traza dicen si 32 queda
-  por encima de la escala de ruido del gradiente, donde cada parche de más compra menos.
-- **El micro-lote es hardware, no receta:** con acumulación el gradiente es el mismo para
-  cualquier partición, porque ninguna capa acopla muestras. `auto` da 16 en 96 GiB, 11 en 48 y 3
-  en la 5070 Ti. En `referencia`, 48³ × 2 no entró en 16 GB: los tests y las corridas exactas
-  usan `--micro-lote 1`.
-- **El costo se lee en s/it, no en horas.** En la 5070 Ti, con micro-lote 2, la sonda del
-  2026-10-13 dio 0.280–0.291 s por parche (8.96–9.30 s/it), y `ventana-3d-12h` corrió a
-  9.17–9.24 s/it sin contar el ADMM ni la estabilidad. La grilla del 2026-10-08, sin el resto del
-  bucle, daba 0.250 s por parche a micro-lote 4 y 0.265 a 2. En otra tarjeta lo mide la sonda, y
-  N ≈ horas · 3 600 / (s/it), menos las validaciones.
-- **Tamaño de un estado** (derivado): pesos, m y v de Adam tres veces (la corrida, el respaldo y
-  el mejor), los pesos de `best_qsm.pth` (4.7 MB) y la traza hasta `it` (112 B por iteración:
-  4.5 MB en la 40 000). Da ~51 MB en la 40 000; la bitácora cuenta ~47 MB por estado en la
-  corrida larga.
-- **`ITERACIONES_TANDA` y `GUARDAR_CADA`** son defaults de ese piloto: la corrida larga pasa los
-  suyos por bandera (bitácora, «La corrida larga»).
-
-`--mode` vale `rapido` por defecto, no `referencia` como en `train.py`: en 3D `referencia` cuesta
-~21× por vóxel (47.9 contra 2.26 µs) y a 48³ × 2 no entró en 16 GB. Una corrida en `rapido` no
-repite bit a bit, así que de ella se lee la tasa sobre semillas; una contra otra, sólo rama contra
-tronco (mismos parches y ruido), sobre la dispersión del tronco (AGENTS.md, «Entrenamiento 3D»).
-
-### MEMORIA
-
-`vram_predicha` predice el pico de `torch.cuda.max_memory_allocated` del entrenamiento, sin la
-evaluación, como `FIJA + n · P³ · POR_VOXEL[modo, checkpointing]`, con n el micro-lote. Se ajustó
-a la grilla de la 5070 Ti (2026-10-08: forward + backward, `R.grad` compilado):
-
-- **`FIJA = 0.61`:** la recta de 48³ en `rapido` por n = 1 y n = 4 (4.14 y 14.72 GB), en n = 0.
-  Por mínimos cuadrados, con n = 2 (7.69), sería 0.625 y 3.525: no cambia ninguna elección.
-- **`rapido`, 3.19e-5 GiB por vóxel:** la pendiente de esa recta (3.527 por parche de 48³).
-  Predice 8.97 a 64³ × 1 contra 8.78 medidos, y a 32³ × 4 subestima 8 % (4.79 contra 5.21): por
-  eso el `MARGEN`.
-- **`intermedio` y `referencia`, 7.0e-5:** por encima de los cuatro medidos (`referencia` 32³ × 1
-  y × 2, 2.48 y 4.77; 48³ × 1, 7.60; `intermedio` 48³ × 1, 7.55), que sobreestima 9 a 17 %: la
-  pendiente desde `FIJA` da 5.7e-5 a 6.3e-5.
-- **Con `--checkpointing`:** 3.4e-6 en `rapido` (64³ × 4: 4.11; 96³ × 1: 3.33, que sobreestima
-  9 %) y 5.6e-6 en `referencia` (64³ × 2: 3.56); `intermedio` no se midió y usa el de
-  `referencia`. La grilla checkpointeaba los S pasos, pero el forward de la VNet checkpointea un
-  paso sólo si su x lleva gradiente: x_0 lo lleva con `--guard-amp`, y sin la bandera el paso 1
-  guarda sus activaciones hasta el backward. `vram_predicha` le suma entonces
-  `POR_VOXEL[modo, False] / S`, un paso de los S sin checkpointing (medido en CPU: 1.00 a 1.04
-  pasos), 6.6e-6 en total en `rapido` y 1.26e-5 en `referencia`. Por eso `--checkpointing` baja
-  la memoria ~5×, y ~9× sólo con `--guard-amp`.
-- **`MARGEN = 0.10`** del presupuesto, supuesto: la evaluación (recortes de 128³ sin gradiente), la
-  fragmentación del allocator y los workspace de cuDNN, que en otra tarjeta pueden ser otros. Con
-  micro-lote 3 y validaciones se midieron 11.47 GiB contra 11.19 predichos (bitácora, «Costo y
-  memoria»).
-
-**El presupuesto** (`elige_micro_lote`) es min(`--vram-gb`, memoria de la tarjeta), en GiB como
-los reporta torch, algo menos que la etiqueta: la 5070 Ti de «16 GB» da 15.45 (16 303 MiB en
-`nvidia-smi`). Si es menor que la tarjeta, `set_per_process_memory_fraction` no deja a PyTorch
-pasar de ahí: la tarjeta puede estar compartida, y mejor un OOM propio que pisar a otro proceso.
-En CPU el presupuesto es `--vram-gb`, y `auto` elige lo mismo que en una tarjeta de ese tamaño.
-
-**En la tarjeta de destino**, `VRAM_GB = 96` (RTX PRO 6000 Blackwell Max-Q, entera para el
-autor): en ~95 GiB entrarían 24 y `auto` da 16, con 57.1 GiB predichos; 32 pediría 113.5. Si 16
-es más rápido por parche que 8 no está medido: lo dice la sonda, y si no lo es, `--micro-lote 8`
-(28.8 GiB) rinde igual. Con 48 GiB a 48³ en `rapido` entran 12 (42.9 de 43.2 útiles) y `auto` da
-11: 32 = 11 + 11 + 10, las mismas tres pasadas que 12, con 39.4 GiB predichos. Lo que cuenta es
-saturar el cómputo, no llenar la memoria: en la 5070 Ti, de 48³ × 2 a × 4 el costo por vóxel ya
-bajaba sólo 6 % (2.39 a 2.26 µs). Con `--checkpointing` `auto` da 32 (23.9 GiB predichos), un solo
-micro-lote: la columna 10 de la traza es entonces la 5 y no estima nada; para conservarla,
-`--micro-lote 16`.
-
-**`--sonda-vram` lo mide** (`sonda_vram`). Todo lo anterior se ajustó en 16 GB y se extrapola a
-96: es derivado, no medido en la tarjeta de destino. La sonda corre `SONDA_ITERACIONES = 4` de
-forward + backward con cada tamaño de `tamanos_utiles(--lote)` (para 32: 1 a 8, 11, 16 y 32), de
-menor a mayor y compilado como para entrenar, hasta el primero cuyo pico pasa de los útiles o da
-OOM; imprime predicho contra medido y lo deja en `sonda-vram.json`, sin escribir nada más ni
-entrenar. Si lo medido admite más que `auto`, se pasa `--micro-lote` explícito. Imprime además
-los segundos por parche de las tres últimas iteraciones, entre dos `torch.cuda.synchronize`: la
-primera (`SONDA_DESCARTADAS = 1`) compila `R.grad` para esa forma, porque va con `dynamic=False`,
-y deja a cuDNN elegir algoritmos. Es lo que dice, en la tarjeta de destino, si llenar más memoria
-acelera. Tres iteraciones ordenan micro-lotes; el costo de la corrida se mide en la corrida, con
-la tarjeta sola (regla 3 de AGENTS.md). La sonda sube el `recompile_limit` de dynamo a
-2·(tamaños) + 2: cada micro-lote son dos entradas de `R.grad` (el primer paso con x sin gradiente
-y los demás con; medido en CPU el 2026-10-09), y pasado el límite seguiría en eager y mediría otra
-memoria (61 % más a 64³ × 1).
-
-La sonda no corre la evaluación. En una corrida de humo (48³ × 4, `--checkpointing`, sin
-`--guard-amp`) el pico total, evaluación incluida, fue 3.59 GiB, y el modelo predice 3.53 para el
-entrenamiento solo. Al terminar, el log y `estado.json` dan el pico de la corrida, evaluaciones
-incluidas (`vram_pico_gb`), junto al predicho (`vram_predicha_gb`).
-
-**La evaluación QSM no entra en el modelo ni en la sonda:** es sin gradiente sobre los 160³ de
-COSMOS y pide 5.19 GiB de pico en `rapido` (6.92 en fp32; medido en la 5070 Ti el 2026-10-12), por
-debajo del entrenamiento sin `--checkpointing` desde 48³ × 2 (7.69 medidos) y por encima de él
-con `--checkpointing` a 48³ × 4 (3.53 predichos): ahí el pico de `estado.json` puede ser el suyo.
-Si no entra, su OOM lo ataja `evalua_qsm` y el entrenamiento sigue (EVALUACIÓN QSM). **La
-estabilidad tampoco entra:** guarda el grafo de `R.grad` sobre un cubo de 96³ y pide ~9 GB en
-float32 (derivado de la RSS en CPU, sin medir aparte en GPU), más que la evaluación QSM; su OOM lo
-ataja `mide_estabilidad` (ESTABILIDAD).
-
-### CALENDARIO DEL LR
-
-En `train.py` el lr vive en `opt.param_groups` y lo mueve `MultiStepLR` sólo en los hitos; el
-respaldo lo copia con el resto del estado de Adam, y por eso `rebobina()` lo conserva a mano. Acá
-el lr es una función pura de la iteración, `lr_en(it, hitos)`: `LR` a la mitad por cada hito
-≤ it − 1, como `MultiStepLR`, que avanza después del paso (con un hito en 25 000, la 25 000 usa
-4e-4 y la 25 001, 2e-4). `entrena` lo escribe en el optimizador al principio de cada iteración: ni
-el respaldo ni un estado reanudado pueden traer un lr viejo, y una rama puede reanudar con otro
-calendario. `test_lr_en_reproduce_multisteplr` lo compara con `MultiStepLR` iteración por
-iteración. La columna 11 de la traza es el lr leído del optimizador, el que usó `opt.step()`.
-
-`--hitos` acepta cualquier lista: sin la bandera son los múltiplos de `LR_HALVE_EVERY` (25 000)
-hasta `--iterations`, como en el paper; sola, ninguno, que es lr constante. Con `--meseta`,
-`lr_en` recibe además los hitos que puso la meseta, que viajan en el estado (MESETA).
-
-### MICRO-LOTES
-
-El micro-lote es cualquier entero hasta `--lote`, no un divisor: `particion` parte el lote en
-ceil(lote / m) trozos que difieren a lo sumo en uno, los mayores primero (32 con 12 da
-11 + 11 + 10). Lo que cuesta tiempo son las pasadas por iteración, no la memoria ocupada: un trozo
-más grande que no quita una pasada sólo pide más memoria. Por eso `micro_lote_auto` toma el mayor
-de `tamanos_utiles` que entra, que deja menos pasadas con el menor pico (11 y no 12 en 48 GiB), y
-el micro-lote que guardan `config.json` y el estado es el mayor trozo: `--micro-lote 12` queda en
-11. En la tarjeta de destino son dos pasadas de 16; en 48 GiB, tres en vez de las cuatro que daría
-un divisor (8); en la 5070 Ti, once (diez de 3 y una de 2) en vez de dieciséis.
-
-**La aritmética** (`gradiente_del_lote`): cada trozo entra a la media del lote con su peso,
-`loss / veces` con `veces = lote / n`, y la columna 10 escala por el mismo `veces`. Con trozos
-iguales ese cociente es la cantidad de trozos, entero y exacto, y la corrida es bit a bit la de un
-divisor: medido el 2026-10-16 en `referencia` y CPU, con seis configuraciones de 6 iteraciones
-(micro-lotes de 2 y de 1, con workers, ruido ciego, `--guard-amp` y `auto`), `traza.npy`,
-`history.json` y estado idénticos a los de la versión que exigía un divisor. Con trozos desiguales
-el gradiente es el del lote en aritmética exacta y cambia el orden de suma
-(`test_un_lote_en_trozos_desiguales_es_el_mismo_lote`). El DataLoader entrega el lote entero y el
-bucle lo corta con `torch.split`: los mismos parches en el mismo orden. El ruido se sigue
-sorteando trozo por trozo, así que con `--sigma` fijo y P³ múltiplo de 16 es el mismo para
-cualquier partición (REANUDACIÓN).
-
-Cada forma de trozo compila `R.grad` aparte (`dynamic=False`, dos entradas por forma), y con
-trozos desiguales hay dos formas: `arma_modelo` sube el `recompile_limit` de dynamo a 16 (el
-default es 8), para que ninguna forma de la validación o del ADMM caiga en eager.
-
-### SOBREAJUSTE
-
-`--sobreajuste` es la prueba de que la tubería puede aprender: cada iteración ve el mismo lote,
-los parches 0 a `--lote` − 1 sorteados de los primeros `--lote` volúmenes de la lista (los únicos
-que carga), armado una vez en `arma_entrenamiento`, con el mismo ruido, porque `entrena` vuelve el
-generador del ruido a su semilla en cada iteración. Si la tubería aprende, la pérdida de ese lote
-baja mucho más que la de validación: la red se ajusta a ese lote con su ruido. La validación agrega `psnr_lote`, el PSNR
-de ese lote leído de la pérdida de la iteración (antes de su paso, dividida por C·P³), al lado del
-PSNR de validación.
-
-Va sin las dos cotas del disyuntor (`revisa_banderas` pone `--guard` y `--guard-abs` en infinito);
-siguen el rechazo de un gradiente no finito, que no pasa nunca, y el rebobinado tras
-`GUARD_SEGUIDOS` rechazos. Con el mismo lote, un rechazo deja la iteración siguiente idéntica (sin
-paso de Adam no cambia nada) y se repite para siempre, y el rebobinado vuelve al mismo estallido:
-en la sonda `sobreajuste-3d` (2026-10-16, semilla 1, lote 4 de 48³) el estallido de la 8
-(‖g‖ 360 706 contra una mediana de 2 314) volvió en la 37, la 66 y la 95, con los mismos ‖g‖ y
-pérdida en todos los decimales impresos. Con datos frescos el disyuntor sí sale: después de
-rebobinar, los parches siguen adelante. El resultado de la prueba: bitácora, «Lo que mostraron las sondas».
-
-### MESETA
-
-`--meseta N` mira el checkpoint en el ADMM y, si su NRMSE deja de bajar, parte el lr o corta. La
-regla es `paso_meseta`; la aplica `aplica_meseta`, llamada desde `valida_qsm`. Cada evaluación QSM
-sin fallo compara su NRMSE mínimo con el mejor visto: si lo mejora, la cuenta vuelve a cero; si
-no, suma uno, y a las N seguidas el lr se divide por 2 desde la iteración siguiente (esa iteración
-pasa a ser un hito de `lr_en`) y la cuenta vuelve a cero sin olvidar el mejor. Agotadas
-`--meseta-mitades` (`MESETA_MITADES = 5`, el tope que pidió el autor), la meseta siguiente corta:
-`corrida.corte` queda en esa iteración, se guarda el estado, `estado.json` dice
-`"terminada": true` con `corte` (motivo, iteración y mitades) e `iteraciones_hechas`, y el bucle
-sale por su único `break` (`test_la_meseta_parte_el_lr_y_corta`). Sin COSMOS, `--meseta` es un
-error al arrancar: no habría NRMSE con qué decidir.
-
-- **Mira `nrmse_min_pct`**, el mínimo de la trayectoria del ADMM, de toda evaluación sin fallo.
-  Con la parada de dos subidas (EVALUACIÓN QSM) coincide con el final salvo en un ADMM no finito.
-  Se eligió el mínimo cuando el ADMM corría 100 iteraciones sin parada: mientras no convergía, el
-  final saltaba decenas de puntos entre dos evaluaciones seguidas y el mínimo se movía menos de
-  uno (144.02 → 102.53 % contra 34.23 → 34.30 %, y 37.79 → 69.71 % contra 32.15 → 32.98 %, en
-  `ventana-3d-12h`). El mínimo elige su iteración con el χ de COSMOS: sirve para seguir el
-  entrenamiento, no da un mapa sin referencia. `best_qsm.pth` se elige con la misma cantidad. Una
-  evaluación con el mínimo no finito no cuenta (`paso_meseta` devuelve `"nula"`: ni mejora ni
-  suma a la paciencia, y el log lo dice); una que levanta excepción no llega a la regla. Si fallan
-  todas, la meseta no actúa y el lr queda constante hasta el techo: lo avisan «qsm FALLÓ» en el
-  log y `qsm/fallo` = 1 en W&B.
-- **Sin umbral de mejora:** cualquier baja reinicia la cuenta, también una de centésimas. N = 1 es
-  el «inmediatamente» del pedido. Exigir una mejora de 1σ sube las mitades falsas en vez de
-  bajarlas (Monte Carlo del 2026-10-19: 2 500 × 1 pasa del 8 al 27 %); sólo sirve para ver antes
-  una meseta de verdad.
-- **La paciencia que importa es en iteraciones**, N por la cadencia de la evaluación QSM, no en
-  evaluaciones: con la misma paciencia la cadencia casi no cambia nada. En el Monte Carlo, con la
-  tendencia subiendo 1σ cada 1 000 iteraciones, en 5 000 iteraciones parten el lr por error
-  100 × 10 (1 000 iteraciones) el 80 % de las veces, 2 500 × 1 el 8 %, 100 × 25 el 1 %, y
-  500 × 10, 2 500 × 2 o 100 × 50 (5 000) el 0 %. En 2D, entre la 10 000 y la 24 000 a lr
-  constante, «sin récord de PSNR» con 2 000 iteraciones de paciencia habría disparado en 4 de 8
-  corridas con el PSNR todavía subiendo 0.024–0.091 dB; con 4 000, en 1; con 6 000, en ninguna.
-  La configuración de la corrida larga: bitácora, «La meseta».
-- **`--meseta-desde`** (pedido del autor): las evaluaciones de antes de esa iteración no cuentan
-  ni dejan mejor, y la primera desde ahí fija el de las dos métricas; `best_qsm.pth` sí mira
-  todas. Arrastrar el mejor de antes la dejaría estancada para siempre: en 3 de las 4 corridas 3D
-  con 3 o más evaluaciones el mejor NRMSE mínimo es el de la primera, en la 250 (32.89, 33.22 y
-  32.89 %, con el mínimo en la iteración 23–27 del ADMM), y la rama de 2 500 no lo venció en
-  2 250 iteraciones.
-- **`--meseta-psnr`** (pedido del autor): la mitad y el corte piden además que el PSNR que elige
-  `best.pth` (en el cerebro con `--mascara-cerebro`) no haya hecho récord en las mismas N
-  evaluaciones; cada métrica lleva su mejor y su cuenta, y las dos vuelven a cero al partir. Es la
-  regla «Y». En las series 3D (cada 250, hasta la 2 500), la de sólo NRMSE con N = 2 habría
-  partido el lr en la 750, 1 250, 1 750 y 2 250, con el PSNR en el cerebro subiendo de 31.85 a
-  33.38 dB y el NRMSE recuperando 2.03 puntos a lr constante; la Y no disparó nunca. En el Monte
-  Carlo, con ruidos independientes, baja las mitades falsas de 100 × 10 del 80 al 21 %; si los dos
-  ruidos se correlacionan, protege menos (no medido). El PSNR del recorte entero no sirve: en la
-  rama de 2 500 no hizo récord en la 750 ni en la 2 250 mientras el del cerebro subía. Un PSNR no
-  finito anula la evaluación, como un NRMSE no finito.
-- **En la última iteración no decide** (`valida_qsm` pide `it < --iterations`): ya no queda
-  corrida que cambiar. Por eso el `mejor` de la meseta en `estado.json` puede quedar detrás del de
-  `best_qsm`.
-- **Su estado** (los hitos, la cuenta, el mejor y su iteración; con `--meseta-psnr`, también los
-  del PSNR) viaja en `estado-<it>.pth`: reanudar sigue la misma regla, y una rama puede cambiar
-  `--meseta`, `--meseta-mitades`, `--meseta-desde` y `--meseta-psnr` como cambia `--hitos`
-  (`CALENDARIO`), heredando las mitades del tronco. W&B recibe `meseta/mitades`,
-  `meseta/sin_mejora` y los mejores en cada evaluación que pasa por la regla.
-- **Cortar va contra la regla de `train.py`**, que no corta nunca porque los análisis de
-  supervivencia cuentan filas de la traza. Por eso viene apagada y el corte queda escrito: una
-  corrida cortada es censurada por diseño en `corte.iteracion`, ni viva ni muerta.
-
-### REANUDACIÓN
-
-`estado-<it>.pth` (`guarda_estado`) guarda todo lo que el bucle lee: pesos, `opt.state_dict()`, la
-ventana `escala`, el respaldo completo con `it_respaldo`, los contadores (`rechazos`, `seguidos`,
-`max_seguidos`, `rebobinados`, `limpias`, `descartadas`, `it_rebobinado`), `history`, `best_psnr`,
-`max_grad`, las horas, el generador del ruido, los de torch (CPU y CUDA), la iteración, la config
-de la VNet y las banderas. Además, lo que el directorio tenía hasta `it`: la traza, `mejor` (el
-payload de `best.pth`), `qsm` (las filas de `qsm.jsonl`), `mejor_qsm` (el payload de
-`best_qsm.pth`, o None) y `meseta`. Así el estado se basta solo: no depende de que `traza.npy`,
-`best.pth`, `best_qsm.pth` o `qsm.jsonl` de su directorio sigan enteros ni de que sean de su
-linaje, y una rama puede arrancar mientras el tronco los reescribe. Lo leen `lee_estado` (las
-banderas), `arma_modelo` (los pesos), `main` (Adam y el ruido), `corrida_desde_estado` (las
-cuentas) y `restaura_generadores`. `corte` no viaja: al reanudar vuelve a None.
-
-- **Un estado anterior a una bandera de receta** la tiene en su default: `lee_estado` compara con
-  `parser.get_default` la que falta. Uno escrito antes de que existiera `--mascara-cerebro` no
-  la tiene y se reanuda sin ella; con la bandera prendida, se rechaza
-  (`test_reanudar_un_estado_sin_banderas_nuevas`). Uno sin `qsm` arranca sin evaluaciones QSM
-  previas; uno sin `mejor_qsm`, sin `best_qsm.pth`; uno sin `meseta`, con la meseta nueva.
-- **Los parches no necesitan estado:** el parche `i` sale de `(seed, offset + i)`, así que se
-  reanuda con `offset = it · lote`. El generador global de torch no lo usa nada del bucle; se
-  restaura igual, después de `iter(loader)`, que saca de él una semilla para los workers.
-- **Qué se puede cambiar:** seguir en el mismo `--out` sólo admite cambiar `LIBRES` (cadencias,
-  workers, seguimiento, evaluación QSM con Sim2, estabilidad, `val_snr`, `micro_lote`, `vram_gb`,
-  `sonda_vram` y las tres del disyuntor, `guard`, `guard_abs` y `guard_respaldo`, que no tocan la
-  aritmética mientras el disyuntor no rechaza y sirven para reanudar protegida una corrida lanzada
-  sin él); una rama, además, `CALENDARIO` (`--hitos`, `--meseta`, `--meseta-mitades`, `--meseta-desde` y
-  `--meseta-psnr`). Lo demás cambiaría la aritmética, y `lee_estado` lo rechaza en vez de
-  ignorarlo.
-- **Seguir en otra tarjeta** cambia `--micro-lote` (o `--vram-gb`, que lo elige con `auto`), y está
-  permitido: el lote, los parches y el gradiente en aritmética exacta son los mismos, pero el orden
-  de suma no, así que desde el corte la corrida no es bit a bit la que hubiera seguido, y el log lo
-  dice con un AVISO que nombra lo que cambia. `config.json` y el estado guardan el micro-lote
-  efectivo, no `auto`. El ruido sale de `torch.randn` con el generador en CPU, micro-lote por
-  micro-lote: con `--sigma` fijo y P³ múltiplo de 16 da los mismos valores partido de cualquier
-  manera, porque se generan de a 16 (verificado el 2026-10-09 con torch 2.13: 4 parches de 48³ de
-  una vez, 2 + 2 y 1 + 1 + 1 + 1, idénticos bit a bit; a 15³ no). Con `--sigma-max` no: cada
-  micro-lote sortea sus sigmas antes que su ruido, y otra partición le da a cada parche otro
-  ruido. Con `--guard-amp`, la amplificación adjunta suma normas micro-lote por micro-lote: su
-  valor depende de la partición, y con él lo que el disyuntor rechaza.
-- **Verificado en `tests/test_train3d.py`:** en `referencia` y CPU, 12 iteraciones seguidas contra
-  6 + 6 y 9 + 3 reanudadas dan `traza.npy`, `history.json`, log y estado final idénticos bit a bit,
-  con ruido ciego, aumentos y rebobinados a los dos lados del corte
-  (`test_reanudar_da_la_misma_corrida_bit_a_bit`). `rebobina()` restaura una copia del respaldo,
-  así que el respaldo guardado en el estado es el del momento en que se tomó
-  (`test_el_respaldo_del_estado_es_el_del_momento_en_que_se_tomo`). Seguir desde la 6 con
-  `--micro-lote 2` un estado de micro-lote 1 hereda la traza bit a bit y queda a 7.8e-7 relativo,
-  como mucho, de la corrida seguida en las 6 iteraciones siguientes, sin ser bit a bit; con otro
-  `--lote` se rechaza (`test_reanudar_con_otro_micro_lote_avisa_y_sigue`).
-
-### DIRECTORIO DE SALIDA
-
-Al arrancar, `prepara_salida` deja `--out` como lo describe el estado (vacío, sin `--reanudar`):
-
-- `estado.json` se borra: mientras falta, la corrida está en vuelo o la mataron, como en
-  `train.py`, y los análisis de supervivencia cuentan con eso.
-- `config.json` se escribe, y `history.json`, `traza.npy` y `qsm.jsonl` se reescriben hasta `it0`
-  (`qsm.jsonl` no queda si el estado no trae evaluaciones QSM).
-- Un `last.pth`, `best.pth` o `best_qsm.pth` que no sea el del estado (otra iteración u otro PSNR)
-  se aparta como `<nombre>-descartada-<it>.pth`, sin borrarlo (`aparta`), y `best.pth` y
-  `best_qsm.pth` se reponen desde el estado. Uno que no se puede leer no traba el arranque: se
-  aparta como `<nombre>-descartada-ilegible.pth`. Si el nombre ya está tomado, por otro linaje
-  descartado que llegó a la misma evaluación, se le agrega `-2`, `-3`…: nada apartado se pisa.
-
-Así, seguir en el mismo `--out` desde un estado anterior al último no deja un `estado.json`
-«terminada» de la corrida corta, ni un `best.pth` de iteraciones que no están en la traza ni en
-`history.json`, y `mejor_psnr` de `estado.json` es siempre el criterio de `best.pth`: su PSNR o,
-con `--mascara-cerebro`, su PSNR en el cerebro (y `best_qsm`, el de `best_qsm.pth`). Una rama
-hereda `history`, `best_psnr`, `best.pth` y `best_qsm.pth` del tronco. Los `estado-<it>.pth` de un
-linaje descartado se quedan: cada uno se basta solo, y se pisan cuando la corrida nueva llega a su
-iteración.
-
-### TRAZA
-
-`float64`, una fila por iteración, `COLUMNAS = 14`. Las diez primeras son las de `train.py`, en su
-orden, porque los `scripts/` las leen por posición; una columna nueva va al final. Sus nombres en
-W&B, en `seguimiento.COLUMNAS_TRAZA`.
-
-| Col. | Qué |
-|---|---|
-| 0 | pérdida |
-| 1 | T |
-| 2 | ∂L/∂T |
-| 3 | λ |
-| 4 | ∂L/∂λ |
-| 5 | ‖g‖ sin recortar |
-| 6 | mediana de la ventana del disyuntor |
-| 7 | amplificación adjunta (NaN sin `--guard-amp`) |
-| 8 | rechazado (0/1) |
-| 9 | rebobinado (0/1) |
-| 10 | ‖g‖ del primer micro-lote, como si fuera el lote |
-| 11 | lr que usó el paso, leído del optimizador |
-| 12 | iteración efectiva |
-| 13 | σ medio del lote |
-
-Las cinco primeras se escriben antes del paso de Adam: son los valores que produjeron esa
-pérdida.
-
-- **Columna 10:** la norma del gradiente tras el primer backward, por `veces` (`lote / n`). Con la
-  5 estima offline la escala de ruido del gradiente, B_simple = tr(Σ)/|G|² (McCandlish et al.,
-  2018), con los lotes `--micro-lote` y `--lote`: el efectivo, que imprime el log al arrancar; si
-  cambia al reanudar, la columna cambia de tamaño desde el AVISO. Sólo lee `.grad` entre dos
-  backward, que acumulan sobre el mismo tensor: no cambia ningún bit
-  (`test_leer_el_gradiente_entre_backwards_no_cambia_un_bit`). Con `--micro-lote` = `--lote` es
-  la 5 y no estima nada, y en la iteración 1 es bit a bit la ‖g‖ de una corrida con lote de
-  `--micro-lote` (mismo parche, ruido y pesos; los factores 2 son exactos en binario).
-- **Columna 12:** `it` menos lo descartado por los rebobinados, min(it − it_respaldo,
-  it − rebobinado anterior) por evento (`aplica_disyuntor`). Es la abscisa del PSNR a iteración
-  pareada.
-- **Columna 13:** `--sigma`, o la media de los sorteados con `--sigma-max`.
-
-### DISYUNTOR EN 3D
-
-`GUARD_VENTANA`, `GUARD_SEGUIDOS` y `GUARD_LIMPIAS` se importan de `train.py`, los de BSDS, porque
-el relativo es invariante de escala. En 3D cambian tres cosas, medidas (bitácora, «El disyuntor
-en 3D» y «Qué pasó con los estallidos»):
-- **`GUARD_3D = 10`, no 5.** Con 5, los escalones de ‖g‖ (5–12× la mediana, con la pérdida
-  normal) se volvían rebobinados cada ~93 iteraciones. Con ruido ciego, la razón sana no pasó de
-  16.9 en 6 514 iteraciones, siempre en lotes sueltos, y el estallido de `ciego-epocas-l32` (carpeta borrada; números en la bitácora, 22-10) fue de
-  1 389×.
-- **Sin cota absoluta:** si `--guard-abs` no se pasa, vale `inf`. La cota sólo decide antes de
-  que la ventana se llene, y en 3D el arranque sano la cruza: en las cuatro corridas ciegas hubo
-  picos de 1.06e4 a 4.8e7, que se resolvieron solos.
-  - Si se los rechaza, la red no se mueve, los lotes siguientes vuelven a dar ‖g‖ alto con los
-    mismos pesos, y la racha rebobina al respaldo de la iteración 3.
-  - En el arranque sólo se rechaza lo no finito.
-- **`GUARD_RESPALDO_3D = 50`, y sólo con el relativo armado** (`aplica_disyuntor`).
-  - Sin el relativo, una iteración aceptada es sólo una iteración finita, y el respaldo puede ser
-    una red ya rota: `ciego-epocas-l32` respaldó en la 253 un estado de después del estallido.
-  - Con 250, un estallido en la 179 rebobinaba a la 3.
-  - El primer respaldo se sigue tomando a las `GUARD_LIMPIAS` aceptadas, para que el rebobinado
-    por un gradiente no finito tenga adónde volver.
-
-**La corrida trabada:** dos rebobinados seguidos al mismo respaldo, sin un refresco entre medio.
-El log dice `TRABADA` y W&B manda una alerta; el bucle no se corta (AGENTS.md).
-
-`GUARD_SEGUIDOS = 25` viene de la racha sana más larga en BSDS, que fue de 18.
-
-### RUIDO CIEGO Y AUMENTOS
-
-Apagados por defecto: con los defaults la corrida es la receta del paper en 3D. `--sigma-max` > 0
-sortea un σ por parche en U(`--sigma-min`, `--sigma-max`) con `add_noise_ciego`, del mismo
-generador del ruido (`SIGMA_MIN = 0`: U(0, 55) es la convención de DnCNN-B). `--sigma-log` lo
-hace log-uniforme en [`--sigma-min`, `--sigma-max`] (pide `--sigma-min` > 0). La red vigente usa
-[0.81, 55]/255: SNR (pico/σ) de 315 a 4.6; 0.81 es SNR 100 en la convención vieja, la de la media
-del cerebro (bitácora, «Ruido ciego log-uniforme»). `--fraccion-limpias p` deja cada parche sin
-ruido con probabilidad p. `--aug-signo` y `--aug-ganancia` los aplica `PatchDataset3D` después de
-elegir el parche y su orientación, así que un brazo y su control ven los mismos parches.
-
-La validación que elige `best.pth` es a `--sigma` fijo. `--val-snr` (`valida_niveles`) agrega
-niveles en SNR = pico/σ (pico 1, el percentil 99.5 al que se normaliza cada T1), con las mismas
-semillas: con las máscaras, en el cerebro. Van a `history.json`, al log y a W&B como
-`val_snr<SNR>/*`, sin elegir checkpoints.
-
-### MÁSCARA DE CEREBRO
-
-Apagada por defecto, y receta: no está en `LIBRES`, así que reanudar con otro valor se rechaza.
-`--mascara-cerebro` lee `<data-root>/mascaras/train/<sujeto>.npy` para cada volumen de
-`--train-list` (las escribe `datasets/mascaras_ldm100k3d.py combina`, alineadas vóxel a vóxel con
-`images/train`), una por vez con un generador (2 000 juntas serían ~10 GB), y cada parche pasa a
-ser un cubo entero dentro del cerebro, a `MARGEN_CEREBRO` = 1 vóxel o más de su borde
-(`ddr/data3d.py`). Con la máscara el parche no ve cráneo, cuero cabelludo ni aire, y casi nada del
-LCR externo (HD-BET deja 1–3 vóxeles sobre la superficie pial); sin ella, con el filtro de tejido,
-sólo el 4.0 % de los parches de 48³ cae entero en el cerebro. El precio es la periferia: a 48³ los
-cubos cubren el 66 % del cerebro y el 18.5 % de su franja cortical (≤ 6 mm del borde); a 32³, el
-80 % y el 38 % (bitácora, «Datos: LDM_100k en 3D»; por qué deepbet ∩ HD-BET sin TTA, en el
-bloque final de `datasets/mascaras_ldm100k3d.py`; por qué margen 1, en el de `ddr/data3d.py`).
-
-Si falta alguna máscara, `arma_entrenamiento` sale con error antes de que `prepara_salida` toque
-`--out`, y dice cuántas faltan y los tres comandos que las generan. Con la bandera también son
-obligatorias las de los volúmenes de validación (`arma_validacion`), porque `best.pth` se elige
-con el PSNR en el cerebro. Un volumen sin cubos queda fuera del sorteo con un aviso, y el log de
-arranque dice cuántos tienen cubos y la mediana de esquinas por volumen. La evaluación no depende
-de la bandera (los mismos recortes de 128³ y los mismos PSNR, en todo el recorte, en tejido y, si
-están las máscaras de `mascaras/val`, en el cerebro), así que una corrida con la bandera y una sin
-ella se miden sobre lo mismo.
-
-### EVALUACIÓN Y ARCHIVOS DE SALIDA
-
-Cada `--eval-every` iteraciones y en la última, `valida_denoising` llama a `evaluate_denoising3d`,
-que mide el PSNR y el NRMSE medios sobre los recortes fijos de `EVAL_RECORTE`³ (128³) de la lista
-de evaluación, con ruido de semilla fija por volumen (`SEMILLA_VAL` + i), en todo el recorte y sólo
-en tejido (vóxeles limpios > `UMBRAL_TEJIDO` = 0.05), sin gradiente y en el modo de la corrida
-(bf16 en `rapido`). Sin `--epocas`, esta validación hace de época del seguimiento; con `--epocas`
-(BUCLE), `history.json` y W&B llevan además la época (`epoca`, `train/epoca`). Si están las
-máscaras de cerebro de todos los volúmenes de evaluación
-(`<data-root>/mascaras/val/<sujeto>.npy`), mide además el PSNR en el cerebro, con la máscara
-recortada con la misma ventana: es la región que ve el entrenamiento con `--mascara-cerebro`, que
-no ve cráneo ni aire, mientras el recorte entero los tiene. Agregarla no cambia los PSNR de antes
-(`test_la_mascara_de_cerebro_no_cambia_los_psnr_de_antes`). El NRMSE es el de
-`ddr/qsm3d.nrmse_pct`, 100·‖x̂ − x‖/‖x‖ por volumen y promediado como el PSNR: en un volumen es
-función del PSNR, y deja hablar en las unidades de QSM (bloque final de `ddr/seguimiento.py`,
-MÉTRICAS). Después de guardar todo eso vienen, si toca, la estabilidad (ESTABILIDAD) y la
-evaluación QSM (EVALUACIÓN QSM).
-
-En `--out` quedan:
-
-- **`config.json`:** las banderas de la última invocación, defaults incluidos, con el micro-lote
-  efectivo en vez de `auto`, y `commit` (`commit_git`: el HEAD, con `+cambios` si lo versionado
-  tiene cambios, o None sin git), también sin W&B.
-- **`history.json`:** una entrada por validación: `iteration`, `efectiva`, `psnr`,
-  `psnr_tejido`, `nrmse_pct`, `nrmse_pct_tejido`, `psnr_cerebro` y `nrmse_pct_cerebro` (sólo con
-  las máscaras), `epoca` (sólo con `--epocas`), `psnr_lote` (sólo con `--sobreajuste`), `T`,
-  `lambda`, `val_snr<SNR>_*` (con `--val-snr`) y, en las que toca la estabilidad, `estabilidad`,
-  `lambda_max` y `estabilidad_cambio` (o `estabilidad_fallo`).
-- **`qsm.jsonl`:** una línea por evaluación QSM: `iteration`, `efectiva`, `target_std` (el
-  ganador) y lo de `evalua_qsm` sin los volúmenes `chi` y `chi0` (con el NRMSE y el update de cada
-  iteración del ADMM, `nrmse_trayectoria_pct` y `update_trayectoria`) y las métricas del panel, o
-  `fallo`; con varios targets, cada uno en `por_target`; más las tres de la estabilidad en COSMOS
-  (o `estabilidad_fallo`). No existe si la corrida no hizo ninguna.
-- **`qsm_sim2.jsonl`:** lo mismo en Sim2, con `--qsm-sim2` (EVALUACIÓN QSM), sin estabilidad.
-- **`traza.npy`:** `float64`, `COLUMNAS` = 14 por iteración (TRAZA). Se reescribe al arrancar, en
-  cada validación y en cada estado.
-- **`last.pth`:** la última validación; **`best.pth`**, la de mejor PSNR en el recorte entero o,
-  con `--mascara-cerebro`, en el cerebro. Claves: `config` (la de `vnet_config3d`, con R de tipo
-  `tdv3d`), `model`, `iteration`, `psnr`, `optimizer`.
-- **`best_qsm.pth`:** el checkpoint para QSM (EVALUACIÓN QSM): `config`, `model`, `iteration`,
-  `psnr`, `target_std`, `nrmse_min_pct`, `iter_min`, `nrmse_final_pct`, `iteraciones`, `motivo`
-  y `estabilidad`, sin `optimizer`. No existe si ninguna evaluación QSM dio un NRMSE mínimo finito.
-- **`estado-<it>.pth`:** cada `--guardar-cada`, en la última y en un corte, todo lo que hace falta
-  para reanudar (REANUDACIÓN).
-- **`estado.json`:** sólo al terminar (`cierra`), y se borra al arrancar: `terminada`,
-  `iteraciones_pedidas`, `iteraciones_hechas`, `iteracion_efectiva`, `corte`, `meseta` (el estado
-  de la regla, con `--meseta` o si heredó hitos de ella), `mejor_psnr`, `psnr_final`, `rechazos`,
-  `max_seguidos`, `rebobinados`, `reanudada_de`, `horas`, `vram_pico_gb` (el medido, evaluaciones
-  incluidas) y `vram_predicha_gb` (el de MEMORIA); las `qsm_*` de `resumen_qsm` (evaluaciones,
-  fallos, el último NRMSE final con su iteración y su motivo, y el menor con la suya; None sin
-  evaluaciones QSM), y `best_qsm`, las claves de `RESUMEN_BEST_QSM` de `best_qsm.pth` (o None). Con
-  `--mascara-cerebro`, `mejor_psnr` es el PSNR en el cerebro (el criterio de `best.pth`) y
-  `psnr_final`, el del recorte entero en la última validación: no se comparan entre sí (31.35
-  contra 26.77 en `runs/prep3d-punta`).
-- **`seguimiento.json`, `wandb/`:** con W&B (SEGUIMIENTO), el id de la corrida y, offline, la
-  corrida.
-- **`sonda-vram.json`:** sólo con `--sonda-vram`, que no escribe nada más y no entrena.
-
-La traza y los `.pth` se escriben a un temporal y después `replace` (`guarda_traza`,
-`guarda_pth`): un corte no deja ninguno a medio escribir con el nombre bueno. `qsm.jsonl` se agrega
-línea por línea (`anota_jsonl`), y un error al escribirla se avisa sin cortar: el estado lleva las
-filas.
-
-### SEGUIMIENTO
-
-W&B es una vista de `--out`, no otra fuente: todo lo que registra está también en la traza,
-`history.json`, `qsm.jsonl` o `estado.json`. Lo hace `ddr/seguimiento.py`, donde está el porqué de
-los modos, la identidad de la corrida y la protección de cada llamada; acá van dónde se llama y qué
-se registra.
-
-- **`abre`**, desde `abre_seguimiento`, después de `iter(loader)`: los workers ya existen y no se
-  forkea con los hilos de wandb vivos. Con `padre` = `--reanudar` y `desde` = it0, `abre` sigue la
-  misma corrida sólo si W&B no registró nada después de `desde`: extender una terminada, o un
-  corte que cayó justo en un estado. Tras un corte común (registra cada `--log-every` y los
-  estados van cada `--guardar-cada`) lo registrado pasa del estado: abre otra corrida, con el
-  mismo nombre, y el id viejo queda en `descartadas` de `seguimiento.json`. Una rama es otra
-  corrida, en el grupo del tronco (los tres casos, con test offline). El grupo lo elige `abre`
-  (el del tronco, o su nombre) y no se pasa: así una rama de una rama queda en el grupo del tronco
-  original. La config es la de `config.json`: `vars(args)` con el micro-lote efectivo, más
-  `commit`. Con `--seguimiento online`, si wandb o la credencial faltan (`falta_para_online`) o W&B
-  no abre, la corrida sale con error antes de entrenar.
-- **Cada `--log-every`** (`registra_progreso`), en la fila de la iteración: `metricas_traza` (las
-  columnas de la traza con los nombres de `COLUMNAS_TRAZA`, más los rechazos y rebobinados
-  acumulados), `train/grad_norm_max` (el max‖g‖ del intervalo, que no pierde un estallido entre
-  dos muestras), `train/s_por_it` (sin validaciones ni estados: el reloj se corre tras cada uno)
-  y, con GPU, `train/vram_pico_gib` (el pico desde el arranque, evaluaciones incluidas); con
-  `--epocas`, `train/epoca` (las épocas completadas, con fracción: el eje x alternativo). Cada
-  `--log-every` y no por iteración: W&B muestra lo que muestra el log, y la traza tiene todas las
-  filas. Por iteración también entraba (0.185 ms por llamada, medido; 53 MB por corrida de 40 000,
-  derivado), pero no agregaba nada que la traza no tenga.
-- **En cada validación:** `val/psnr`, `val/psnr_tejido`, `val/psnr_cerebro` y
-  `val/nrmse_pct_cerebro` (con las máscaras), `val/nrmse_pct`, `val/nrmse_pct_tejido`,
-  `val/epoca` (con `--epocas`), `val/psnr_lote` (con `--sobreajuste`) y la lámina
-  `val/denoising` (`lamina_denoising` del primer volumen de evaluación, siempre el mismo: limpia |
-  ruidosa | salida | 5·|error|). Con `--val-snr`, por nivel: `val_snr<SNR>/psnr` y
-  `val_snr<SNR>/psnr_entrada` (en el cerebro, con las máscaras; con ellas, también `nrmse_pct` y
-  `nrmse_entrada_pct`) y la lámina `val_snr<SNR>/denoising`.
-- **En cada evaluación QSM:** `qsm/nrmse_final_pct`, `qsm/nrmse_min_pct`, `qsm/iter_min`,
-  `qsm/iteraciones`, `qsm/alpha`, `qsm/segundos`, `qsm/update_final`, `qsm/fallo` (0 o 1), las
-  métricas del panel (`hfen_pct`, `xsim`, `residuo_dato_pct`, `factor_cono`, las de χ₀ como
-  `chi0_*` y `gt_residuo_dato_pct`), `qsm/mejor_target` y la lámina `qsm/reconstruccion`
-  (`lamina_qsm`: GT | χ₀ sin red | reconstrucción | error, en la máscara, ±0.1 ppm). Son las del
-  target de menor NRMSE mínimo; con varios targets, cada uno queda además en `qsm_t<target>/*`
-  (0.15 → `qsm_t015`). Con `--qsm-sim2`, lo mismo en `qsm_sim2/*` y `qsm_sim2_t<target>/*`. Con
-  `--meseta`, `meseta/*`. `motivo` es texto: va al log, a `qsm.jsonl` y, el de la última, al
-  resumen.
-- **Alertas** (`alerta`): al log como `ALERTA:` y a W&B, que las manda por correo o Slack si la
-  cuenta tiene encendidas las «Scriptable run alerts». Salen en cinco casos: cada rebobinado;
-  `TRABADA` (DISYUNTOR EN 3D); el PSNR que elige `best.pth` bajo el de la entrada ruidosa; ese PSNR
-  `CAIDA_PSNR` = 3 dB o más bajo el mejor; y el mínimo del ADMM en COSMOS en su iteración 0 (la red
-  no mejora χ₀).
-- **Con la cadencia de la evaluación QSM**, haya COSMOS o no: `val/estabilidad` y
-  `val/lambda_max`; con COSMOS, también `qsm/estabilidad` y `qsm/lambda_max` (ESTABILIDAD). Una
-  estabilidad que falla no registra nada en W&B: queda en el log y en `estabilidad_fallo`.
-- **Al final**, después de `estado.json`: `resumen` con lo mismo que `estado.json`, y `cierra`.
-
-Las láminas se arman dentro de `registra_lamina`: un error al armarla cuesta la imagen, no la
-corrida ni las métricas QSM de esa evaluación (`test_una_lamina_qsm_rota_no_tira_sus_metricas`),
-y sin seguimiento no se arma. Con `--seguimiento no`, wandb ni se importa (test). No toca la
-aritmética: con W&B offline y la evaluación QSM, la traza es bit a bit la de la corrida sin
-ninguna de las dos (`test_seguimiento_offline_de_una_corrida`, con wandb instalado), y `abre` y
-`registra` no tocan los generadores (`tests/test_seguimiento.py`).
-
-### EVALUACIÓN QSM
-
-Lo que el autor pidió: medir el modelo como denoiser dentro de la reconstrucción QSM, que es su
-destino. Es el ADMM plug-and-play de `../tdv/wTDV_QSM_torch_3d.py` en `ddr/qsm3d.admm_wtdv`, con
-k = 1 (la red 3D sobre los 160³ de COSMOS de una vez) y su protocolo: μ = 0.008, μ₂ = 1.0 y
-`target_std` = 0.06 (por defecto: `--qsm-target-std`); la parada no (abajo). No viene de
-`../QSM-TDV`, que no tiene ADMM: reconstruye con pasos de gradiente explícitos. Las máscaras, los umbrales de parada del autor y el
-número que reproduce con su red 2D, en `ddr/qsm3d.py` (PROTOCOLO DEL AUTOR). La métrica es la
-suya, el NRMSE contra `chi_cosmos` en su máscara, medido sobre M·χ.
-
-- **La parada** (decisión del autor, 2026-10-19). `evalua_qsm` llama a `admm_wtdv` con
-  `max_iter = --qsm-max-iter` (`QSM_MAX_ITER = 25`), `tol = -inf` (sin el corte por TOL y CORTE
-  del script) y `subidas_para_cortar = QSM_SUBIDAS = 2`: el ADMM para cuando el NRMSE contra
-  COSMOS sube dos iteraciones seguidas (motivo `empeora`), o si el update no es finito, y pare como
-  pare devuelve el χ de menor NRMSE que vio. Así `nrmse_final_pct` y `nrmse_min_pct` son el mismo
-  número salvo en un ADMM no finito, y los dos eligen su iteración con el χ de COSMOS: es una
-  parada que mira la referencia, sirve para comparar los checkpoints de una corrida y no para un
-  sujeto sin χ (`test_la_evaluacion_qsm_para_si_empeora_con_techo_de_25`).
-- **Por qué sin TOL y CORTE:** se ajustaron para la red 2D del autor en el pseudo-3D, no para una
-  red 3D, y con ellos ninguna de las 31 evaluaciones 3D cortó en 100 iteraciones.
-- **Por qué 25:** con 25 el orden entre redes sale casi el del final. En las 31 trayectorias 2D y
-  pseudo-3D de 25 o más iteraciones, la correlación de rangos del NRMSE en t con el final es +0.07
-  en t = 1, +0.82 en t = 2, +0.87 en t = 3, +0.93 en t = 10 y +0.98 en t = 24, y el de t = 24
-  queda una mediana de 0.12 pp sobre el mínimo (máximo 0.80, salvo una oscilante de 5.39). En 3D
-  el mínimo cayó en t ≤ 24 en 29 de 31 evaluaciones (t ≤ 7 en 19 de 25 con máscaras).
-- **Por qué dos subidas y no una:** sobre 26 trayectorias, parar en la primera subida da el mínimo
-  de t ≤ 24 en 19, y en la segunda, en 25 de 26, con una iteración más; la que no sube 16 seguidas
-  desde t = 3 (bitácora, «La evaluación QSM»).
-- **La referencia, para reportar y no para decidir:** el pseudo-3D oficial da 26.08 % en t = 24
-  sobre M·χ (25.94 % a 100), y el 2D oficial, 26.57 % a 25. El objetivo del autor para la red 3D
-  es ~26 % a 25 iteraciones; la corrida se compara contra sí misma. `qsm.jsonl` guarda el NRMSE y
-  el update de cada iteración (`nrmse_trayectoria_pct`, `update_trayectoria`): con ellos se mide
-  después el orden temprano en 3D y se calibra una parada sin referencia.
-- **Cuándo** (`valida`): en las validaciones, después de que `valida_denoising` guardó
-  `history.json` y los `.pth` (un corte duro a mitad del ADMM no pierde la validación) y antes del
-  estado, que lleva la fila. Con `--eval-qsm-cada 0`, en todas; con N > 0, en las de iteración
-  múltiplo de N y en la última.
-- **Los datos:** `--qsm-datos` (`QSM_DATOS` = `datasets/qsm_cosmos`) con `params.mat` y
-  `chi_cosmos.mat`, copiados de `../tdv/data_mat` (`QSM_ORIGEN`); `carga_qsm` los carga una vez al
-  arrancar, en numpy y en CPU (102 MB y 0.5 s, medido el 2026-10-12). Si falta alguno, un AVISO
-  dice cuál y de dónde copiarlo, la evaluación queda apagada y el entrenamiento sigue: no es
-  receta, y una corrida sin ella entrena igual. Con `--meseta`, en cambio, faltar COSMOS es un
-  error al arrancar. `--qsm-datos ''` la apaga sin aviso (los tests que no la miran).
-- **En el modo de la corrida:** `denoiser_3d` con el autocast de `--mode` (bf16 en `rapido`) y el
-  `R.grad` compilado, que en 160³ compila una forma más (`dynamic=False`). Con las del
-  entrenamiento y la validación son 4 entradas de dynamo con trozos iguales (dos más con trozos
-  desiguales), bajo el `recompile_limit` de 16, y volver a entrenar no recompila (medido en CPU
-  con formas chicas).
-- **No puede matar el entrenamiento:** `evalua_qsm` ataja toda `Exception`, incluido
-  `torch.cuda.OutOfMemoryError`, libera la caché de CUDA fuera del `except` (adentro la traza del
-  error retiene los tensores) y devuelve `fallo`, que `valida_qsm` manda al log, a `qsm.jsonl` y a
-  W&B como `qsm/fallo` = 1 (`test_un_fallo_de_la_evaluacion_qsm_no_mata_la_corrida`, con un ADMM
-  que levanta un OOM). La lámina va fuera de `evalua_qsm`: un error al armarla no tira las
-  métricas (SEGUIMIENTO).
-- **No perturba el entrenamiento:** corre en modo eval y sin gradiente, deja el modelo en modo
-  train, no usa ningún generador (ni el del ruido ni el de los parches) y no escribe nada que el
-  bucle lea. En `referencia` y CPU, con un COSMOS de juguete de 24³, la traza, la historia, el log
-  y los pesos finales salen bit a bit iguales con y sin ella
-  (`test_la_evaluacion_qsm_no_toca_el_entrenamiento`).
-- **Costo**, medido en la 5070 Ti en `rapido` (2026-10-12 y 2026-10-19): 3.41 s por iteración de
-  ADMM (la primera evaluación de cada proceso compila: +10 a +43 s) y 5.19 GiB de pico; en fp32 sin
-  compilar, 25.95 s y 6.92 GiB. Las 25 iteraciones son ~85 s, y la evaluación entera, con la
-  validación (22.6 s) y las dos estabilidades (61.9 s), ~170 s. Contra 8.77 s por iteración de
-  entrenamiento, todo cada 100 suma un 19.4 % (+47 h en 100 000), cada 500 un 3.9 % y cada 2 500
-  un 0.8 %; la validación de sólo PSNR cada 100 suma un 2.6 %, y PSNR cada 100 con QSM cada 500,
-  5.9 %. En la tarjeta de destino no está medido; como todo corre la misma red, el cociente
-  debería ser parecido. Con la parada de dos subidas, una evaluación puede usar menos de 25.
-- **`best_qsm.pth` es el checkpoint que se pasa a QSM**, porque el PSNR de denoising no sirve para
-  elegir un prior PnP (AGENTS.md, «Lo que ya se sabe»). El criterio: la evaluación de menor
-  `nrmse_min_pct`, lo mismo que mira la meseta, entre todas las evaluaciones (también las de antes
-  de `--meseta-desde`). El final, las iteraciones, el motivo y la estabilidad viajan con él y no
-  eligen. La estabilidad bajo `UMBRAL_ESTABILIDAD` no predice la convergencia: en `ventana-3d-12h`
-  habría elegido la 200, con 1.54 y el ADMM en 144 % tras 100 iteraciones, y en 2D `ciego2d-35k`
-  converge con 2.14. Exigir que el ADMM corte por TOL y CORTE tampoco sirve: esos umbrales
-  dependen de cada red, y una red 3D nueva podía dejar el archivo sin escribir en toda la corrida.
-  Ojo: el mínimo elige su iteración con el χ de COSMOS, así que puede ganar una red cuyo ADMM pasa
-  cerca y después se aleja (en `ventana-3d-12h`, 34.23 % en t = 6 y 144 % en la 100); si una
-  parada calibrada llega ahí se sabe recién con el grid de después del entrenamiento.
-- **Cómo se escribe** (`valida_qsm`): tras una evaluación sin fallo, si su NRMSE mínimo es el menor
-  hasta ahora, con `guarda_pth` y una línea en el log; un mínimo NaN (ninguna iteración finita) no
-  lo escribe. Lleva lo de `best.pth` salvo el optimizer (es para usar; para seguir entrenando está
-  el estado) más `target_std`, `nrmse_min_pct`, `iter_min`, `nrmse_final_pct`, `iteraciones`,
-  `motivo` y `estabilidad` (None si no se midió o falló). Viaja en el estado como `mejor_qsm`, y
-  al reanudar se aparta o se repone como `best.pth` (DIRECTORIO DE SALIDA). Sin COSMOS no se
-  busca, y el arranque lo dice en una línea. Con `--guardar-cada` igual a la cadencia de la evaluación QSM
-  (`--eval-qsm-cada`, o `--eval-every` si aquélla es 0) queda además un `estado-<it>.pth` por
-  evaluación, para elegir otro a mano o reevaluarlo a otros targets. Así van las corridas vigentes
-  (`--guardar-cada 496` y `--eval-every 496`) y la corrida larga del README (`--guardar-cada 500`
-  y `--eval-qsm-cada 500`).
-- **Ojo con `estado.json`:** `qsm_nrmse_mejor_pct` es el menor NRMSE final de todas
-  (`resumen_qsm`); lo de `best_qsm.pth` está en `best_qsm` (`RESUMEN_BEST_QSM`). Con la parada de
-  dos subidas suelen coincidir. Comparar sólo vale con los mismos COSMOS y `--qsm-max-iter`, que
-  son libres al reanudar: cambiarlos a mitad mezcla criterios en la misma elección, y nada lo
-  verifica.
-- **Tests** (`test_best_qsm_es_el_de_menor_nrmse_minimo` y vecinos): con los NRMSE forzados, se
-  escribe en la iteración del menor mínimo (no en la del menor final, ni en una sin NRMSE finito, y
-  sí en una que no cortó, con el final en 90 % y estabilidad 7); sin ningún mínimo finito no hay
-  archivo; reanudar repone el del estado y aparta uno ajeno; y la traza es la de la corrida sin
-  QSM.
-- **`--qsm-target-std`, 0.06 por defecto:** es el `TARGET_STD` que el autor calibró para su red 2D
-  color; queda como default para no mover las corridas anteriores. En la etapa 2, con dos redes 3D
-  y dos sujetos, 0.06 fue el peor de {0.02, 0.06, 0.25, 0.35}; las corridas largas evalúan a
-  varios targets (abajo; bitácora, «Etapa 2» y «Abierto»). Va también al punto de la estabilidad en QSM, que es la entrada del
-  primer denoiser del ADMM y depende de α.
-- **Varios `--qsm-target-std` (2026-10-24):** el ADMM corre a cada uno, y la fila de `qsm.jsonl`,
-  `best_qsm.pth`, la meseta y `qsm/*` usan el de menor NRMSE mínimo, con `qsm/mejor_target`. Cada
-  uno queda en `por_target` y en `qsm_t<target>/*` (0.25 → `qsm_t025`); lo mismo en Sim2, que
-  elige el suyo. El punto de la estabilidad usa el primero. Existe porque con el target fijo en
-  0.25 el QSM parecía empeorar al entrenar, y con el mejor de cada checkpoint mejora (bitácora,
-  «RESULTADO del barrido 0.02 / 0.06 / 0.12»). Cuesta un ADMM más por target y sujeto.
-- **Sim2** (`--qsm-sim2`, `valida_sim2`): el mismo ADMM, a los mismos targets y con la misma
-  cadencia, sobre un segundo sujeto (`datasets/qsm_sim2`, que arma `datasets/prepara_sim2.py`).
-  Va a `qsm_sim2.jsonl`, al log y a W&B (`qsm_sim2/*`); elige su propio mejor target, no elige
-  checkpoints, no toca la meseta ni mide la estabilidad. Si el archivo no se puede leer, un AVISO
-  la apaga y el entrenamiento sigue; `--qsm-sim2 ''`, el default, la apaga sin aviso.
-- **Abierto:** una parada sin referencia para la red 3D está sin calibrar; se calibra con un grid
-  después del entrenamiento (bitácora, «Abierto»).
-
-### ESTABILIDAD
-
-El número del paso explícito del esquema, (T/S)·λ_max(∇²R(x)), que `ddr/qsm3d.estabilidad` mide en
-un punto x: el paso amplifica si pasa de `UMBRAL_ESTABILIDAD` = 2 (el porqué y el método, en
-`ddr/qsm3d.py`, ESTABILIDAD). Viene de la 2D: explicó por qué los checkpoints 2D propios rinden
-peor que el oficial como prior del ADMM de QSM y no convergen. Medido a la amplitud de
-entrenamiento (σ = 25) los cuatro dan 1.38–2.01 y el PSNR no los distingue; a la de uso (la
-estimación inicial del ADMM llevada a std 0.06), con los dos extremos del espectro, el paso del
-oficial expande ×1.27 (ρ de −0.28 a 1.03) y el de los propios ×1.77–23.9 (2026-10-12). El PSNR de
-la validación es ciego a esto; este número no. Ojo: `estabilidad` devuelve el MÓDULO del
-dominante, y con el dominante negativo (Rayleigh < 0) el paso expande aunque el módulo quede bajo
-`UMBRAL_ESTABILIDAD`.
-
-- **Dónde:** en dos puntos, armados una vez al arrancar (`arma_puntos_de_estabilidad`). `val`, el
-  punto de entrenamiento (`punto_validacion`): el cubo central de `--estabilidad-lado`³ del primer
-  recorte de evaluación, con el ruido que le pone la validación (σ = `--sigma`, semilla
-  `SEMILLA_VAL`, la que `valida_denoising` pasa explícita a `evaluate_denoising3d`; se sortea
-  sobre el recorte entero y después se corta), así que es lo que la validación ve en ese cubo y no
-  usa el generador del ruido. `qsm`, sólo con COSMOS: `punto_qsm3d`, la entrada del primer
-  denoiser del ADMM (α·M·χ₀) recortada a un cubo centrado en la máscara, en el device de la
-  corrida, que es donde corre el ADMM. Un lado que no entra se recorta al volumen (en los tests,
-  el 96 por defecto queda en los 16³ del recorte de evaluación). Si `punto_qsm3d` falla, un AVISO
-  apaga sólo la estabilidad en QSM.
-- **Cuándo:** con la cadencia de la evaluación QSM (`--eval-qsm-cada`), haya COSMOS o no: `val`
-  después de guardar la validación (`valida_estabilidad`, que reescribe `history.json` con la
-  entrada completada), y `qsm` antes del ADMM, en la misma fila de `qsm.jsonl` (`valida_qsm`).
-- **Cómo:** en float32 IEEE (sin autocast ni TF32, aunque la corrida sea `rapido`) y con el
-  `R.grad` de la clase, no el compilado de la instancia: no suma entradas de dynamo (medido en CPU
-  con formas chicas). No toca pesos, `.grad` ni generadores, y una excepción, también un OOM, la
-  ataja `mide_estabilidad` como `evalua_qsm`: va al log y a `estabilidad_fallo`, y el bucle sigue
-  (test con una `estabilidad` que levanta). Con y sin la medición (`--estabilidad-lado 0`), en
-  `referencia` y CPU, la traza, el log del entrenamiento, los pesos, Adam y los generadores salen
-  bit a bit iguales (`test_la_estabilidad_no_toca_el_entrenamiento`).
-- **Qué se guarda** (`claves_estabilidad`): `estabilidad` (el paso), `lambda_max` (‖Hv‖, el módulo
-  del autovalor dominante, como en el script 2D) y `estabilidad_cambio`, el cambio relativo de la
-  última iteración de la potencia; no el reloj, que cambiaría la fila al reanudar. El log
-  (`linea_estabilidad`) da además el cociente de Rayleigh (el signo del dominante: ≈ −λ_max si es
-  negativo), T, los segundos y `*INESTABLE*` desde `UMBRAL_ESTABILIDAD`. Un cambio grande dice que
-  las 40 iteraciones (`ITERS_ESTABILIDAD`) no alcanzaron: el número queda debajo del verdadero.
-- **El lado:** `--estabilidad-lado` = `LADO_ESTABILIDAD` = 96, el del script 2D. El número
-  depende del lado (en el modelo de humo, 0.85 a 32³ y 1.27 a 64³ en COSMOS): se compara al mismo
-  lado. `--estabilidad-lado 64` baja la memoria ~3.4×, y 0 la apaga.
-- **Costo:** en CPU con 8 hilos y la CPU compartida (2026-10-12), 13.9 s por validación a 32³ y
-  208 s a 64³, los dos puntos. En la 5070 Ti a 96³, ~33 s por punto (133–134 s por corrida en
-  `ventana-3d-12h`, dos validaciones de dos puntos, 2026-10-13) y 61.9 s por validación con los
-  dos puntos (2026-10-19). Memoria, derivada de la RSS: ~9 GB a 96³ (~2.7 a 64³); en GPU no se
-  midió aparte, y el pico de las corridas de `ventana-3d-12h`, con ella incluida, fue 8.16 GiB. Si
-  no entra, queda `estabilidad_fallo`.
-- **Qué decide: nada.** Se registra (log, `history.json`, `qsm.jsonl`, W&B y el propio
-  `best_qsm.pth`) y no corta, no cambia el entrenamiento ni elige el checkpoint (EVALUACIÓN QSM).
-
-## ddr/qsm3d.py
-
-### PROTOCOLO DEL AUTOR
-
-El ADMM de `admm_wtdv` parte χ en `z2 = Dχ` (datos) y en k copias `z_i = χ` (prior), con duales
-escalados:
-
-```
-χ   = F⁻¹[(μ₂·D·F(z2 − s2) + (μ/k)·Σ F(z_i − s_i)) / (μ₂·D² + μ)]      (D real)
-z_i = M·D_i(α·M·(χ + s_i))/α,                                       s_i += χ − z_i
-z2  = (W²·phase + μ₂·(Dχ + s2))/(W² + μ₂),                          s2  += Dχ − z2
-```
-
-y devuelve M·χ.
-
-- **M es la máscara dura de α** (`datos["mascara"]`, el `refined_mask` del script del autor), no
-  la del NRMSE (`mascara_eval`, χ_COSMOS ≠ 0). Son las máscaras del solver de `../tdv`
-  (`wTDV_QSM_torch_3d.py`), las mismas en su 2D y en su 3D. Con la entrada en M, el prox no
-  depende de lo de afuera. Con la salida en M, el prior vale 0 donde no hay datos (W² = 0), que es
-  donde el TDV amplifica.
-- **k = 1 y k = 3 con el mismo denoiser son el mismo ADMM salvo redondeo**, porque cada split del
-  prior pesa μ/k y juntos pesan μ. Antes de las máscaras, en el sintético del test, se separaban
-  2.5e-8 sobre un χ de 0.1. `test_k1_es_k3_con_el_mismo_denoiser` pide ≤ 1e-6·max|χ|. k = 3 es
-  el pseudo-3D del autor (la red 2D en los tres ejes) y k = 1, la red 3D.
-- **`alpha` se fija en t = 0 con χ₀**, que sale sólo del término de datos (los `z_i` valen 0): no
-  depende de la red. En COSMOS, a target 0.06, da 4.8591, el mismo valor que los logs del autor.
-- **TOL y CORTE.** El update relativo, sobre el volumen entero, baja, toca un mínimo y vuelve a
-  subir. El ADMM se da por convergido al bajar de TOL y corta en la primera iteración cuyo update
-  *anterior* pasa de CORTE; el χ final es el de esa iteración. `TOL = 1.15` y `CORTE = 1.30` los
-  ajustó el autor con la red 2D oficial cuando sólo enmascaraba la salida. Con la entrada también
-  en M, el update de esa red baja sólo a ~1.24 y no corta: las 100 iteraciones dan 25.94 %
-  (`../tdv/README.md`, «Script pseudo-3D»). Ese README usa ahora `tolUpdate = 1.25` y `finUpdate =
-  1.35`, con los que la misma red da 26.01 % en 29 iteraciones; `ddr/qsm3d.py` conserva los de la
-  referencia de 25.94 %.
-- **Los umbrales dependen de la red:** en el 2D, el grid del autor eligió `tolUpdate` de 0.3 a 1.5
-  para cinco redes (`PARAMS` de `../tdv/wTDV_QSM_torch.py`). Para la red 3D no hay calibración
-  todavía, y la corrida no depende de ellos: `evalua_qsm` de `train3d.py` llama a `admm_wtdv` con
-  `tol = -inf`, un techo de `QSM_MAX_ITER = 25` y `subidas_para_cortar = QSM_SUBIDAS = 2`, y
-  `best_qsm.pth` y `--meseta` miran el NRMSE mínimo de la trayectoria («## train3d.py»,
-  EVALUACIÓN QSM y MESETA; bitácora, «La evaluación QSM»). `MAX_ITER = 100`, `TOL` y `CORTE` siguen
-  siendo los defaults de `admm_wtdv`: el protocolo del autor, la referencia.
-
-### REPRODUCCIÓN
-
-- **Sin máscaras** (k = 3, CPU float32, sin compilar; 2026-10-12): 26.8898 % con corte en t = 26
-  (27 x-updates), contra 26.89 % y el mismo corte del autor en GPU con bf16. Iteración a
-  iteración, el NRMSE se separa de su log a lo sumo 0.0026 pp y el update, 0.0094.
-- **Con las máscaras** (GPU bf16, sin compilar; 2026-10-18): 25.9393 % en las 100 iteraciones,
-  sin corte, contra 25.94 % del autor. El update se separa de su log a lo sumo 0.0136.
-
-Los dos con la red 2D color oficial, su `process_axis` y el mismo α. Sobre un sintético, contra el
-bucle del script transcripto en el test, `admm_wtdv` es igual bit a bit: χ, updates, NRMSE de cada
-iteración y α (`test_admm_k3_es_el_script`).
-
-### COSTO DEL 3D
-
-- **CPU** (2026-10-12): `denoiser_3d` con el VNet3D de la corrida de humo (TDV33 3D, 32 features,
-  S = 10) sobre los 160³ de COSMOS de una vez, en float32 con 8 hilos de una CPU compartida:
-  466 y 478 s por iteración, y 7.77 GB de pico de RSS contra 0.63 GB antes del ADMM.
-- **GPU** (5070 Ti, `rapido`, 2026-10-19): 3.413 s por iteración de ADMM, 85 s las 25 del techo de
-  `train3d.py` (bitácora, «La evaluación QSM»). En la Blackwell, sin medir.
-- Cada iteración corre un denoiser. En `train3d.py` (`tol = -inf`) el ADMM recorre el techo de 25
-  salvo que el NRMSE suba dos iteraciones seguidas; con el protocolo del autor, las máscaras y
-  TOL/CORTE sin calibrar para la red 3D, una red que no corta recorrería las `MAX_ITER = 100`.
-
-### ESTABILIDAD
-
-**El número.** Cada paso del esquema desenrollado es un paso de gradiente explícito sobre T·R
-seguido del prox del término de datos (`VNet2D.forward` en `ddr/model.py`, que `VNet3D` hereda;
-la receta lleva `use_prox`, en `vnet_config` de `train.py`):
-
-```
-x ← (x − (T/S)·∇R(x) + (λ/S)·z)/(1 + λ/S)
-```
-
-Su jacobiano es `(I − (T/S)·∇²R)/(1 + λ/S)`: el paso amplifica en la dirección de un autovalor μ
-de ∇²R si `|1 − (T/S)·μ| > 1 + λ/S`, o sea si `(T/S)·μ > 2 + λ/S` o `(T/S)·μ < −λ/S`. Con S = 10
-pasos encadenados, la amplificación se compone. `estabilidad` devuelve `paso` = (T/S)·max|μ| en un
-punto, y se compara con `UMBRAL_ESTABILIDAD = 2`: el λ/S de la receta mueve ese umbral menos de
-0.7 %. Por debajo de 2 un paso también expande, por curvatura negativa (AGENTS.md, «Entrenamiento
-3D»).
-
-**Por qué importa** (2026-10-12; bitácora, «Lo que dejó el 2D»): los checkpoints 2D propios no
-convergen como prior del ADMM. A σ = 25, donde se entrenan, los cuatro dan un índice de 1.38–2.01.
-A la amplitud de uso de QSM, el paso del oficial expande ×1.27 (ρ de −0.28 a 1.03) y el de los
-propios ×1.77–23.9, con dos de los tres dominantes negativos. El orden coincide con el de cuánto se
-degradan, y el PSNR no los distingue.
-
-**Cómo se mide:**
-
-- **El producto Hessiano-vector es exacto:** la VJP por autograd de `R.grad`, que es el gradiente
-  exacto de la energía escrito a mano (`tests/test_gradient3d.py`) y diferenciable (el
-  entrenamiento retropropaga a través de él). Así `J_grad(x)ᵀ·v = ∇²R(x)·v`, sin ε que elegir. El
-  script 2D usaba diferencias centradas con ε = 1e-5·mean|x| en float64; en float32 la cancelación
-  dejaría ~2 de 7 dígitos (ulp/ε ≈ 6e-3) y en bf16 ninguno (la ulp, 4e-3, pasa a ε): derivado, no
-  medido. El grafo de `R.grad` se arma una vez y se recorre `ITERS_ESTABILIDAD` veces
-  (`retain_graph`): cada producto cuesta un backward, no un forward más un backward.
-- **En el dtype de los pesos, sin autocast y sin TF32** (`_sin_tf32` lo apaga mientras dura y deja
-  los flags como estaban): float32 IEEE en la corrida, float64 en los tests. Llama al método de la
-  clase (`type(R).grad`), no al atributo: `train3d.py` pone en la instancia el `R.grad` compilado
-  con `dynamic=False`, que sumaría una entrada de dynamo por cada forma nueva y correría en bf16
-  bajo el autocast de `rapido`. Con el de la clase no suma ninguna, y el compilado da después lo
-  mismo bit a bit (medido en CPU).
-- **No toca el modelo:** `autograd.grad` sólo respecto de x no escribe ningún `.grad`, y el vector
-  de arranque sale de un generador propio en CPU (la misma secuencia en CPU y en GPU), no del
-  global. `test_estabilidad_no_toca_el_modelo_ni_los_generadores`: con los `.grad` de una
-  iteración puestos, pesos, `.grad` y generador global quedan bit a bit, y dentro de un autocast
-  bf16 el resultado es el mismo bit a bit.
-- **`lambda_max` es ‖Hv‖ del último v (unitario)**, como en el script 2D: converge desde abajo al
-  módulo del autovalor dominante, max|μ|, que nunca es menor que el mayor positivo y es él si el
-  dominante es positivo. Si `paso` pasa de 2, el paso amplifica cualquiera sea el signo: con
-  μ ≤ −2S/T, `|1 − (T/S)·μ| ≥ 3`.
-- **`rayleigh`, vᵀHv, da el signo, no el número:** ≈ −`lambda_max` si el dominante es negativo
-  (con pesos al azar pasa: semilla 0 del test, −5.35). Con dos dominantes de signo opuesto y módulo
-  parecido no converge a ninguno: semilla 3 a amplitud 0.1, −2.6731 y 2.6705, y `rayleigh` da
-  0.57 con 200 iteraciones, con ‖Hv‖ entre los dos módulos.
-- **`cambio_relativo`** es |Δλ|/λ entre las dos últimas iteraciones. El error es
-  ~cambio·r²/(1 − r²), con r = |μ₂|/|μ₁|: con r = 0.98, cuarenta iteraciones dejan λ 0.9 % abajo
-  con un cambio de 2.2e-4 (red de juguete, 2026-10-12). Un cambio grande dice que el número es una
-  cota inferior de max|μ|; uno chico no garantiza que no lo sea.
-- **Las constantes:** `ITERS_ESTABILIDAD = 40` y `SEMILLA_ESTABILIDAD = 11` son las del script con
-  que se midió el número en los checkpoints 2D, para que los números se comparen.
-  `UMBRAL_ESTABILIDAD = 2` es la cuenta de arriba. `LADO_ESTABILIDAD = 96` es el `lado` de aquel
-  script, ahora un cubo.
-
-**El test contra la Hessiana** (`test_estabilidad_es_el_autovalor_dominante_de_la_hessiana`): la
-Hessiana de la energía armada entera con autograd, en una red de 4 features sobre 6³ en float64.
-Con 200 iteraciones la potencia da el módulo del autovalor dominante de `eigvalsh` a ~1e-15
-relativo, y `rayleigh` su signo, con un dominante negativo (semilla 0) y con uno positivo (semilla
-1, 3.61); en el empate de signos opuestos, `lambda_max` queda entre los dos módulos.
-
-**El punto QSM.** `punto_qsm3d` es la entrada del primer denoiser del ADMM 3D (k = 1): α·M·χ₀, con
-χ₀ la primera actualización de χ (z = s = 0, así que sólo el término de datos), α =
-`--qsm-target-std`/std(χ₀ en M) (0.06 por defecto, `TARGET_STD`) con la std de `torch.std`
-(n − 1), y cero fuera de M, como la ve el denoiser. No se recalcula: corre `admm_wtdv` una iteración con un denoiser que guarda su entrada,
-así que no puede divergir del ADMM (`test_punto_qsm3d_es_la_entrada_del_primer_denoiser`: bit a bit
-la primera entrada de un ADMM de cuatro iteraciones, y a 1e-5 de la fórmula cerrada en float64).
-El script 2D armaba otra cosa: tres cortes axiales adyacentes como RGB de 96², con la misma fórmula
-(μ₂ = 1) y la std de `np.std` (n). Aquí es un cubo de `LADO_ESTABILIDAD`³ centrado en la caja de M,
-con la ventana de los recortes de evaluación (`_recorte_centrado` de `ddr/data3d.py`): en COSMOS,
-la ventana `[32:128, 34:130, 26:122]` de los 160³, con el 77.6 % de sus vóxeles en M (medido el
-2026-10-12 y el 2026-10-20).
+# Guía de auditoría y porqué del código
+
+Este documento está pensado para **tenerlo abierto al lado del editor mientras auditás el código de
+principio a fin**. Para cada módulo sigue el orden real de sus líneas, explica el flujo de datos y
+de llamadas, justifica cada constante con su medición o derivación, registra qué alternativas se
+probaron y fallaron, y distingue explícitamente **de dónde salió cada pieza**:
+
+- **[TDV original]** — de Kobler et al. (*Total Deep Variation*, 2020/2022) y su repositorio oficial
+  `VLOGroup/tdv` (que publicó **sólo inferencia 2D** y dos checkpoints `.pth`, nunca el código de
+  entrenamiento).
+- **[Port QSM 2D / `../tdv`]** — del port PyTorch sin `optox` y del solver ADMM *plug-and-play*
+  pseudo-3D (`wTDV_QSM_torch_3d.py`, Milovic et al., 2022) en `../tdv`.
+- **[FANSI]** — traducido línea por línea desde MATLAB (`nlTV.m`, `nlL1TV.m`, `compute_hfen.m`,
+  `compute_xsim.m` del FANSI-toolbox).
+- **[Propio]** — reconstruido o diseñado en este repositorio (extensión 3D exacta, receta e inits de
+  entrenamiento, disyuntor con rebobinado y destrabado automático, muestreo en máscara cerebral y
+  cubos de borde, ruido ciego y ganancia relativa, evaluación QSM multi-target con parada por
+  subidas, meseta conjunta QSM+PSNR, reanudación bit a bit, re-entrenamiento en rampa, control en
+  caliente y seguimiento tolerante a fallos).
+
+> **Búsqueda rápida desde los comentarios del código:** los `.py` citan secciones en mayúsculas
+> (`RECETA 3D`, `MESETA`, `TRAZA`…); todas conservan su encabezado exacto y se ubican con
+> `grep -n '^### ' docs/porque-del-codigo.md`. Cómo correr y las banderas están en [`README.md`](../README.md).
+
+---
+
+## Mapa de lectura para auditar todo el repositorio
+
+Si querés revisar el sistema sin saltar hacia atrás, este es el orden en que cada archivo se apoya
+únicamente en los anteriores:
+
+| Orden | Archivo(s) | Líneas | Qué implementa y qué mirar al auditar | Origen principal |
+|---:|---|---:|---|---|
+| **1** | `ddr/conv.py` / `ddr/conv3d.py` | 246 / 218 | Operadores lineales `K`, adjuntas exactas `K^T`, padding simétrico, antialias binomial y proyección de `K1`. | [TDV original] → [Port `../tdv`] → **3D [Propio]** |
+| **2** | `ddr/tdv.py` / `ddr/tdv3d.py` | 286 / 247 | Energía aprendida $R(x)$, activación $C^2$ Student-t, `MicroBlock`, U-Net persistente `MacroBlock` y $\nabla R(x)$ escrito a mano con caché local. | [TDV original] + **caché local y 3D [Propio]** |
+| **3** | `ddr/model.py` | 130 | Esquema variacional desenrollado `VNet2D` / `VNet3D` ($S$ pasos, controles aprendidos `T` y `lmbda`, `prox`, `project_()`). | [TDV original] + **`VNet3D`/checkpointing [Propio]** |
+| **4** | `ddr/data.py` / `ddr/data3d.py` | 177 / 469 | Carga en `float16`, las 48 simetrías del cubo, indexación por suma acumulada en máscara cerebral, cubos de borde, épocas y ruido ciego. | 2D [TDV original]; **todo `data3d.py` [Propio]** |
+| **5** | `train.py` | 363 | Entrenador 2D base: receta del paper reconstruida, `T_INIT = 8·δ_Adam`, modos de precisión y primitivas del disyuntor que hereda `train3d.py`. | Hiperparámetros [TDV original]; **bucle, inits y disyuntor [Propio]** |
+| **6** | `train3d.py` | 2 001 | Entrenador 3D completo (se lee desde `main` en `L1933` o de arriba abajo por bloques): micro-lotes, VRAM, calendario/meseta/rampa, `control.json`, reanudación y validación doble. | **100 % [Propio]** sobre la receta de `train.py` |
+| **7** | `ddr/qsm3d.py` | 601 | ADMM *plug-and-play* (`k=3` pseudo-3D y `k=1` 3D), término de datos lineal y no lineal/L1, métricas QSM, estabilidad espectral y láminas. | Base lineal [Port `../tdv`]; no lineal [FANSI]; **`k=1`, parada y estabilidad [Propio]** |
+| **8** | `ddr/seguimiento.py` | 346 | Integración W&B aislada de fallos y de RNGs, identidad de corridas/ramas (`seguimiento.json`) y alertas. | **100 % [Propio]** |
+| **9** | `evaluate.py` / `a_qsm_tdv.py` | 165 / 124 | Evaluación standalone 2D/3D (`strict=True`) y traductor de checkpoints 3D al formato externo `QSM-TDV`. | **100 % [Propio]** |
+
+---
+
+## 1. El núcleo del modelo (`ddr/conv*.py`, `ddr/tdv*.py`, `ddr/model.py`)
+
+### `ddr/conv.py` y `ddr/conv3d.py` — Operadores lineales con adjunta exacta
+
+TDV no es una red feedforward común: define una energía escalar $R(x)$ y el esquema variacional usa
+su **gradiente respecto de la entrada**, $\nabla_x R(x)$. En vez de construir un grafo doble de
+autograd en cada uno de los $S=10$ pasos, `ddr/` calcula $\nabla_x R(x)$ explícitamente recorriendo
+la red hacia atrás con las **adjuntas exactas** de cada operador lineal: $\langle K x, y \rangle =
+\langle x, K^\top y \rangle$ (verificada a precisión de máquina en `tests/test_conv.py` y
+`tests/test_conv3d.py`). Ojo al leer: el método `.backward(y)` de estas clases **no es el backward de
+PyTorch respecto de los pesos**, sino la aplicación de $K^\top y$ (durante el entrenamiento, PyTorch
+deriva a su vez a través de ambos métodos para obtener $\partial \mathcal{L} / \partial \theta$).
+
+**Recorrido de `ddr/conv3d.py` (espejo 3D de `ddr/conv.py`):**
+
+1. **`symmetric_pad3d` y `symmetric_pad3d_transpose` (`L29–52`) — [TDV original / `../tdv`, extendido a 3D]:**
+   - Espeja copiando también el vóxel del borde (`[a, b, c] -> [b, a, a, b, c, c, b]`). **No**
+     equivale a `F.pad(..., mode="reflect")` de PyTorch (que no repite el borde).
+   - Su adjunta exacta (`symmetric_pad3d_transpose`) no recorta simplemente las tiras exteriores:
+     **suma** lo que cayó en la zona espejada de vuelta sobre los vóxeles interiores de donde había
+     salido (`L45–51`) y luego recorta. Si usaras un recorte simple, $\nabla R$ dejaría de ser el
+     gradiente exacto de $R$ en los bordes.
+2. **`Conv3d` (`L55–160`) — [TDV original, simplificado en 3D]:**
+   - Todas las convoluciones de TDV van **sin sesgo** (`bias=False`). Inicialización gaussiana
+     $\mathcal{N}(0, 1/(C_{\text{in}} k^3))$ (`L90`). (`self.weight.L_init = 1e4` en `L92` es un
+     remanente inocuo del optimizador primal-dual de `VLOGroup/tdv`).
+   - **Proyección en `K1` (`L93–110`):** cuando `zero_mean=True` y `bound_norm=True` (en TDV sólo se
+     activan en la primera capa `K1`), se adjunta el closure `self.weight.proj = l2_proj`. Al
+     inicializar (`L110`) proyecta a la **esfera** unitaria (`surface=True`, $\|w\|_2 = 1$); tras
+     cada paso de Adam (`model.project_()`), proyecta a la **bola** unitaria (`surface=False`,
+     $\|w\|_2 \le 1$) después de restar la media de cada filtro. Esto garantiza dos invariantes del
+     paper: $R(x + c\mathbf{1}) = R(x)$ (invariancia a constantes) y acotación de Lipschitz de `K1`.
+   - **Qué cambió de `conv.py` a `conv3d.py` [Propio]:** en `conv.py` (`L91–101`) existe la rama
+     `invariant` y un buffer `mask` heredados de `VLOGroup/tdv` (necesarios para que los `.pth` 2D
+     oficiales carguen con `strict=True`, porque traen las claves `*.mask` llenas de unos). Como
+     `invariant=False` en toda la arquitectura TDV, en `conv3d.py` se eliminó `mask`: hace
+     exactamente la misma cuenta con una clave menos por capa en el `state_dict` 3D.
+   - **`forward` (`L115–122`) y `backward` (`L124–143`):** `forward` aplica `symmetric_pad3d` de
+     ancho `k // 2` y luego `F.conv3d(..., padding=0)`; `backward` aplica primero
+     `F.conv_transpose3d` (calculando `output_padding` desde `output_shape` para dimensiones impares
+     cuando `stride > 1`) y después `symmetric_pad3d_transpose`.
+3. **`ConvScale3d` (`L162–209`) y `ConvScaleTranspose3d` (`L211–218`) — [TDV original, extendido a 3D]:**
+   - Bajada de escala con antialias **binomial** $b = [1, 4, 6, 4, 1]/16$ (`blur` registrado como
+     buffer $5\times 5\times 5$, producto externo en los tres ejes, `L190–193`).
+   - **Detalle crítico para auditar (`get_weight`, `L195–208`):** el filtro binomial **no** se aplica
+     al volumen de activaciones, sino **al kernel aprendido** $3\times 3\times 3$ con `padding=4`,
+     convirtiéndolo en un kernel efectivo $7\times 7\times 7$ antes de llamar a `Conv3d.forward`
+     (que por eso espeja `7 // 2 = 3` vóxeles en el borde antes de convolucionar con `stride=2`).
+   - `ConvScaleTranspose3d` invierte los roles (`forward` llama a `super().backward`, `backward` a
+     `super().forward`), pero **instancia su propio `self.weight`**: en TDV los operadores de bajada
+     (`conv_down`) y subida (`conv_up`) **no comparten pesos**.
+
+### `ddr/tdv.py` y `ddr/tdv3d.py` — La energía aprendida $R(x)$
+
+Define la densidad por píxel/vóxel $\rho(x) = \frac{1}{m} K_N \circ M_{N_{\text{mb}}} \circ \dots
+\circ M_1 \circ K_1(x)$ ($m = \text{num\_features} = 32$) y la energía total $R(x) = \sum \rho(x)$.
+
+**Recorrido de `ddr/tdv.py` + `ddr/tdv3d.py`:**
+
+1. **Activación `student_t` y `StudentT2` (`ddr/tdv.py:33–50`) — [TDV original + precisión `bf16` Propia]:**
+   - Potencial derivado del log-Student-t ($\alpha = 1$):
+     $$\phi(a) = \frac{\log(1 + \alpha a^2)}{2\alpha}, \qquad \phi'(a) = \frac{a}{1 + \alpha a^2}.$$
+   - Es $C^\infty$ y su derivada $\phi'(a)$ es **redescendente** (crece cerca de $0$, alcanza máximo
+     $\pm 1/2$ en $a = \pm 1$ y decae como $1/a$ para saltos grandes, preservando bordes igual que un
+     prior robusto no convexo). **Nunca se puede cambiar por ReLU**: $\nabla_x R$ multiplica por
+     $\phi'$, y entrenar con Adam requiere derivar $\nabla_x R$, es decir $\phi''$, que en ReLU es
+     cero/delta.
+   - **[Propio, `L39`]:** si `x` entra en `bfloat16` o `float16` (modo `rapido`), `student_t` lo
+     promueve a `float32` antes de `square()` y `log()`, respetando `float64` para los tests de
+     diferencias finitas.
+2. **`MicroBlock` (`tdv3d.py:28–44`) — [TDV original + caché local Propia]:**
+   - Bloque residual sin sesgo $v = u + K_2 \phi(K_1 u)$ (`conv1`, `act`, `conv2`).
+   - Su transpuesta exacta del jacobiano es $J(u)^\top q = q + K_1^\top (\phi'(K_1 u) \odot K_2^\top q)$
+     (`L43`).
+   - **Corrección clave respecto de `../tdv/ddr/tdv.py` [Propia]:** en `../tdv`, `MicroBlock.forward`
+     guardaba `self.act_prime` dentro del módulo. Eso rompe `torch.utils.checkpoint` y cualquier
+     doble evaluación antes del backward. Aquí `forward` devuelve `(v, act_prime)` como variable
+     local (`MacroCache`), manteniendo el módulo 100 % sin estado mutable y sin tocar los nombres del
+     `state_dict`.
+3. **`MacroBlock` (`tdv3d.py:46–142`) — [TDV original]:**
+   - U-Net de `num_scales = 3` niveles con `multiplier = 1` (32 canales en las 3 escalas; **no** se
+     duplican al bajar). Tiene **5 micro-bloques**: dos en las escalas 0 y 1 (`mb[0][0..1]`,
+     `mb[1][0..1]`, uno a la bajada y otro a la subida) y uno solo en el fondo (`mb[2][0]`).
+   - **Persistencia multiescala (`L110`):** a diferencia de una U-Net clásica, `MacroBlock` recibe y
+     devuelve la lista completa `x = [x_0, x_1, x_2]`. En el primer macro-bloque `x_1` y `x_2` entran
+     como `None`; en los macro-bloques 2 y 3 ya vienen poblados y el submuestreo **se les suma**
+     (`x[i + 1] = x[i + 1] + x_down`). `backward` (`L125–142`) aplica exactamente las operaciones en
+     orden inverso y transpuesto.
+4. **`TotalDeepVariation2D` / `TotalDeepVariation3D` (`tdv3d.py:145–247`) — [TDV original, 3D Propio]:**
+   - Arquitectura `TDV33` (`num_mb=3`, `num_scales=3`, `num_features=32`): `self.K1` ($C_{\text{in}}
+     \to 32$, $3^d$, media cero y norma $\le 1$) $\to$ 3 `MacroBlock`s (`self.mb`) $\to$ `self.KN`
+     ($32 \to 1$, kernel $1^d$). En 3D con 1 canal de entrada suma **1 162 112 parámetros** en $R$
+     (+ 2 escalares en `VNet3D` = **1 162 114**), casi $3\times$ el 2D porque cada filtro $3^3$ tiene
+     27 pesos contra 9.
+   - **Potencial final lineal (`_potential` / `_activation`, `L218–224`):** $\psi(u) = u / m$, por lo
+     que $\psi'(u) = \mathbf{1}/m$ (ablación de la Tabla 1 de Kobler et al., 2020: una no linealidad
+     final no mejora y complica la escala).
+   - **`grad(x)` (`L232–237`)** corre `_transformation(x)` guardando `caches` y luego
+     `_transformation_T(ones / m, caches)`. `forward(x)` delega a `grad(x)`.
+     `grad_autograd_reference(x)` (`L239–244`) calcula $\nabla_x \sum \text{energy}(x)$ por autograd
+     sólo para verificar en `tests/test_gradient*.py` que el adjunto manual coincide a precisión de
+     máquina.
+
+### `ddr/model.py` — La red variacional desenrollada (`VNet2D` / `VNet3D`)
+
+**Recorrido de `ddr/model.py` (`L1–130`):**
+
+1. **`L2DenoiseDataterm` (`L31–45`) — [TDV original]:** fidelidad gaussiana $\frac{1}{2}\|x - z\|_2^2$
+   ($A = I$), cuyo operador proximal tiene forma cerrada píxel a píxel:
+   $$\operatorname{prox}_{\tau D}(u, z) = \frac{u + \tau z}{1 + \tau}.$$
+2. **`VNet2D` (`L47–125`) y `VNet3D` (`L127–130`):**
+   - **Desacople de `T` y `lmbda` (`L59–85`) — [Código oficial de `VLOGroup/tdv`]:** en el texto del
+     paper (ec. 7) el paso de regularizador y el de datos comparten un único escalar; en el código
+     publicado por los autores son **dos parámetros aprendidos independientes** (`self.T` y
+     `self.lmbda`), cada uno con su `proj` que hace `clamp_(0.0, 1000.0)`. Atarlos (`lmbda = T`) se
+     probó y descartó aquí porque Adam no es invariante a reparametrizaciones de escala.
+   - **Los $S$ pasos (`forward`, `L87–110`):** arrancando de $x_0 = x$ (en denoising se llama
+     `model(noisy, noisy)`, así que $x_0 = z$), repite para $s = 1, \dots, S$:
+     $$x_s = \frac{\bigl(x_{s-1} - \frac{T}{S}\nabla R(x_{s-1})\bigr) + \frac{\lambda}{S} z}{1 + \frac{\lambda}{S}},$$
+     y devuelve `x_all` de forma `[S + 1, B, C, ...]` (la pérdida mira únicamente `x_all[-1] = x_S`).
+   - **Detalle sutil de `efficient` / checkpointing (`L99–102`) — [Propio]:** `cp.checkpoint` sólo se
+     activa si `self.efficient and x.requires_grad`. En el paso $s = 1$, la entrada $x_0 = \text{noisy}$
+     **no tiene `requires_grad=True`** (salvo que se active `--guard-amp`), por lo que el paso 1
+     corre normal y guarda sus activaciones para derivar respecto de los pesos de $R$; recién desde
+     $s = 2$ el tensor $x_{s-1}$ arrastra gradiente de los pesos y los pasos $2 \dots S$ se
+     checkpointean (`use_reentrant=False`). Eso explica el término extra `POR_VOXEL[modo, False] / S`
+     en el modelo de memoria de `train3d.py` (`MEMORIA`).
+   - **`project_()` (`L112–121`) — [TDV original]:** recorre `self.parameters()` ejecutando `p.proj()`
+     donde exista (`K1.weight`, `T` y `lmbda`). Debe llamarse tras **cada** `opt.step()`.
+   - **`VNet3D` (`L127–130`) — [Propio]:** cambia únicamente el atributo de clase
+     `TDV = TotalDeepVariation3D` (definido en la clase y no como `nn.Module` hijo para no alterar
+     los prefijos `R.*` del `state_dict`).
+   - **Por qué `VNet` es invariante a constantes pero NO equivariante a escala:** sumar $c\mathbf{1}$
+     a $x$ y a $z$ anula $K_1(x + c\mathbf{1}) = K_1 x$ (`zero_mean=True`), luego $\nabla R$ no
+     cambia y el `prox` traslada $+c\mathbf{1}$ intacto hasta $x_S$. En cambio, multiplicar la
+     entrada por $\alpha$ cambia el punto de trabajo de $\phi'(a) = a/(1+a^2)$: aunque no haya sesgos,
+     `VNet(α·z, α·z) / α != VNet(z, z)` (en 3D cambia 14–16 % en redes ciegas y 54–94 % en redes de
+     $\sigma$ fijo). De ahí que la escala $\alpha$ importe tanto dentro del ADMM de QSM.
+
+---
+
+## 2. Datos y muestreo (`ddr/data.py` y `ddr/data3d.py`)
+
+### `ddr/data.py` (`L1–177`) — Datos 2D de la réplica
+- **[TDV original, reconstruido de la sec. 5.1]:** imágenes RGB o gris en `[0, 1]` (`_load_pil`
+  divide por `255.0`), BSDS400 = `train + test` dejando `val` reservado para `CBSD68`, parches
+  aleatorios $93\times 93$ con flips horizontales/verticales y rotaciones de $90^\circ$ (8 simetrías
+  del cuadrado), `add_noise` con $\sigma$ expresado sobre `255.0` y `psnr` con rango `1.0`.
+- **[Propio, `L140`]:** `PatchDataset2D.__getitem__(index)` crea su propio generador
+  `np.random.default_rng((self.seed, index))`: el parche `index` es función pura de `(seed, index)`
+  sin importar cuántos `num_workers` usen el `DataLoader`.
+
+### `ddr/data3d.py` (`L1–469`) — Volúmenes T1, cerebro, borde, épocas y ruido ciego [100 % Propio]
+
+Entrenamos en cubos de cerebro T1 de `LDM_100k` cacheados como `.npy` en `[0, 1]` (percentil 99.5 de
+cada T1 escalado a 1), nunca sobre mapas QSM.
+
+**Recorrido de `ddr/data3d.py`:**
+
+1. **Carga y recortes (`L54–78`):** `PatchDataset3D` mapea del disco los volúmenes **`np.float16`**
+   (`L240` y `_del_disco`, `L407–422`: 8 000 en RAM serían ~78 GB) y convierte cada parche a
+   `float32` al entregarlo; `VolumeDataset3D` (`L371–405`) recorta una ventana fija de
+   `EVAL_RECORTE = 128` ($128^3$) centrada en la caja del tejido (`_recorte_centrado`).
+2. **Indexación exacta de esquinas interiores (`_sumas_cubo` y `esquinas_validas`, `L80–114`):**
+   - `LDM_100k` trae cráneo y fondo: al azar, sólo el **4 %** de los cubos $48^3$ caía entero dentro
+     del cerebro.
+   - `_sumas_cubo` calcula en $O(N)$ por tabla de suma acumulada 3D (inclusión-exclusión en 8
+     esquinas, `L86–87`, restringida a la caja de la máscara para ir $\sim 3\times$ más rápido) todos
+     los orígenes cuyo cubo de lado $P + 2\cdot\text{MARGEN\_CEREBRO}$ está 100 % lleno de máscara, y
+     guarda sólo el vector `uint32` de índices planos (`esquinas`), descartando la máscara booleana
+     (8 000 máscaras crudas ocuparían ~39 GB).
+   - `MARGEN_CEREBRO = 1` porque las máscaras (`deepbet ∩ HD-BET`) tienen ~1 vóxel de incertidumbre
+     en la piamadre.
+3. **Geometría de cubos de borde (`L116–163`, ver `CUBOS DE BORDE` abajo):**
+   - `valor_del_borde` (`L118`): media del limpio en la cáscara exterior de 1 vóxel de la máscara.
+   - `esquinas_borde` (`L125`): orígenes que cruzan el borde con a lo sumo `FUERA_MAX = 0.25` afuera
+     (submuestreados uniformemente si superan `MAX_ESQUINAS_BORDE = 100_000`). Las máscaras para
+     borde se guardan comprimidas con `np.packbits(..., axis=-1)` (`L275`, ~0.6 MB por volumen).
+   - `enmascara_cubo` (`L156`): erosiona `0..EROSION_BORDE` (`5`) vóxeles, resta `c = valor_del_borde`
+     y anula el exterior: entrega `(M·(limpia - c), M)` igual que la entrada $M\cdot v$ del ADMM.
+4. **Las 48 simetrías del cubo (`ORIENTACIONES` y `orienta`, `L165–183`):** las $3! \times 2^3 = 48$
+   permutaciones de ejes y flips (extensión natural de las 8 de 2D).
+5. **Ruido ciego (`add_noise_ciego`, `L185–212`):** sortea en orden fijo `u -> sigmas` (uniforme o
+   log-uniforme) $\to$ `limpias` (si `fraccion_limpias > 0`) $\to$ `noise` gaussiano. Por ese sorteo
+   previo de `sigmas`, aun con `sigma_min == sigma_max` no consume la misma secuencia aleatoria que
+   `add_noise`.
+6. **Determinismo y épocas en `PatchDataset3D` (`L216–369`):**
+   - Cada muestra global `m = self.offset + index` instancia `np.random.default_rng((seed, m))`.
+   - Con `lote_epoca` activo (`--epocas`, default en 3D), `_volumen_de` (`L298–305`) divide `m` en
+     `(epoca, lugar)` y toma `permutation(n)[lugar]` con semilla `(seed, epoca, 1)`: cada volumen con
+     esquinas válidas aporta exactamente un parche por época antes de repetir ninguno.
+   - Los sorteos de geometría van **antes** que los de intensidad (`signo`), de modo que prender un
+     aumento de intensidad o reanudar en `offset = it0 * lote` mantiene exactamente los mismos cubos
+     y orientaciones (`tests/test_data3d.py` lo fija por `sha256`).
+
+---
 
 ## train.py (la receta que hereda el 3D)
 
-`train3d.py` importa de `train.py` lr, betas, σ, S, la arquitectura (`vnet_config`), los init, las
-constantes del disyuntor, `rechaza_lote`, `respalda`, `rebobina` y `MODES`, como los mismos objetos
-(`tests/test_train3d.py` lo exige con `is`): lo que sigue vale para los dos.
+`train.py` (`L1–363`) está cerrado como experimento 2D, pero **es un módulo vivo**: `train3d.py`
+importa directamente de él `LR`, `BETAS`, `SIGMA`, `STEPS`, `FEATURES`, `SCALES`, `MACRO_BLOCKS`,
+`DELTA_ADAM`, `T_INIT`, `LAMBDA_INIT`, `GUARD_LIMPIAS`, `GUARD_SEGUIDOS`, `GUARD_VENTANA`, `MODES`,
+`NOISE_SCALE`, `DATA_RANGE`, `vnet_config`, `prepara_backend`, `rechaza_lote`, `respalda` y `rebobina`
+(`tests/test_train3d.py` verifica identidad de objetos con `is`).
+
+**Mapa rápido de `train.py`:**
+- `L31–78`: constantes de la receta del paper (`L31–48`), `DELTA_ADAM` y `T_INIT` (`L49–54`),
+  constantes del disyuntor (`L55–63`), rutas BSDS (`L64–71`) y `MODES` (`L73–78`).
+- `L81–140`: `vnet_config`, `prepara_backend` y las tres funciones puras del disyuntor (`rechaza_lote`,
+  `respalda`, `rebobina`).
+- `L142–245`: `main()` — banderas, compilación de `model.R.grad` (`L200`, se compila el **método** y
+  no el módulo para que `model.state_dict()` no tenga el prefijo `_orig_mod.`), `DataLoader`, Adam de
+  un solo grupo y `MultiStepLR`.
+- `L247–360`: el bucle de iteraciones y la escritura final de `estado.json`.
 
 ### BUCLE
 
-`main()` de `train.py` arma modelo, datos, Adam y los hitos del lr, y repite `--iterations` veces
-lo mismo que hace `entrena` en `train3d.py`:
+`main()` de `train.py` repite `--iterations` veces (`L247–347`):
 
-1. Dos micro-lotes de `MICRO_BATCH = 16` parches de 93×93 con flips y rotaciones: los 32 del paper
-   con la mitad de memoria y el mismo gradiente, porque ninguna capa mezcla muestras.
-2. Ruido gaussiano nuevo sobre cada parche limpio `y`; la imagen ruidosa `z` es también x_0.
-3. S = 10 pasos `x_s = prox(x_{s-1} − (T/S)·∇R(x_{s-1}))`: R es la energía TDV aprendida, y el
-   prox, `(x + (λ/S)·z)/(1 + λ/S)`, tira hacia `z` con peso λ/S.
-4. Pérdida ‖x_S − y‖², sumada por imagen y promediada sobre el lote: sólo cuenta x_S.
-5. Backward. `clip_grad_norm_` devuelve ‖g‖, la norma global del gradiente antes de recortar (con
-   `--clip inf`, el default, no recorta), y con ella el disyuntor decide si hay paso de Adam. El lr
-   avanza igual.
-6. `model.project_()`: cada filtro de K1, la primera convolución, con media cero y norma ≤ 1, que
-   es la restricción del paper; T y λ recortados a [0, 1000], el rango del `config` oficial.
-7. Una fila de traza; cada `--log-every`, una línea de log; cada `--eval-every`, evaluación.
-
-El bucle no tiene `break` ni chequeo de NaN: una corrida que estalla sigue hasta la última
-iteración, y sólo ahí se escribe `estado.json`. Si ese archivo falta, se cortó desde afuera. En qué
-se aparta `entrena` (parches 3D, micro-lote libre, lr por `lr_en`, disyuntor de razón 10 sin cota
-absoluta, reanudación y el corte de `--meseta`): «## train3d.py», BUCLE.
+1. **Micro-lotes exactos (`L251–275`) [Propio]:** acumula 2 micro-lotes de `MICRO_BATCH = 16` parches
+   $93\times 93$ para formar el lote de `BATCH_SIZE = 32` del paper con la mitad de VRAM y el mismo
+   gradiente exacto (ninguna capa de TDV mezcla muestras del lote, tipo BatchNorm).
+2. **Ruido fresco (`L253–258`) [TDV original]:** cada iteración suma ruido gaussiano nuevo sobre el
+   parche limpio `y`; la ruidosa `z` entra como condición y estado inicial `model(noisy, noisy)`.
+3. **Los $S = 10$ pasos y la pérdida (`L263–267`) [TDV original]:** pérdida cuadrática
+   $\|x_S - y\|_2^2$ sumada espacialmente por imagen y promediada en el lote; sólo interviene $x_S$.
+4. **Disyuntor antes de Adam (`L276–312`) [Propio]:** `clip_grad_norm_` calcula `‖g‖` global antes de
+   recortar (con `--clip inf`, default, no toca los gradientes). `rechaza_lote` decide si se ejecuta
+   `opt.step()`; `sched.step()` avanza igual para respetar el calendario fijo.
+5. **Re-proyección (`L290`) [TDV original]:** `model.project_()` impone media cero y norma $\le 1$ en
+   `K1` y recorta `T` y `lmbda` a `[0, 1000]`.
+6. **Traza y cierre (`L283, L313, L351`) [Propio]:** se graban `traza[it - 1, :5]` **antes** de
+   `opt.step()` (los valores de `T` y `lmbda` que produjeron esa pérdida) y `traza[it - 1, 5:]`
+   después. No hay `break` ni aborto por `NaN`: sólo al completar todas las iteraciones se escribe
+   `estado.json` con `"terminada": true`.
 
 ### CONTROLES APRENDIDOS
 
-- **T es el tiempo de parada:** el largo total del descenso, repartido en S pasos de T/S. **λ**
-  (`lmbda`) es el peso del término de datos. Se aprenden junto con los pesos y tienen pared en 0:
-  con T = 0 el esquema devuelve `z` sin tocar; λ = 0 apaga el término de datos, y al checkpoint
-  oficial le cuesta 0.033 dB en denoising (en QSM, sin medir).
-- **`DELTA_ADAM` = lr/√(1−β₂) = 0.01265** es lo que Adam mueve un parámetro ante un pico de
-  cualquier tamaño, en régimen (t ≫ 1/(1−β₂) = 1000). No hay piso en `T_init`: arrancar en 2·δ o
-  más es higiene de procedencia, no corrección de un modo de fallo, y `test_regla_2delta` de
-  `tests/test_recipe.py` lo pide a `T_INIT` y `LAMBDA_INIT` (su par 3D,
-  `test_t_init_respeta_la_regla_2delta`, sólo a `T_INIT`).
-  Ningún init es del paper.
-- **`T_INIT = 8·δ_Adam ≈ 0.1012`:** con él, una corrida 2D de 10⁵ iteraciones en `referencia`
-  llega a 31.547 dB en CBSD68, contra 31.53 publicado. Bajarlo cuesta rechazos, no PSNR: a 10⁵,
-  2·δ da −0.011 dB y 1.99× rechazos; 1.1·δ, −0.022 dB y 4.7× (bitácora, «Lo que dejó el 2D»). El
-  riesgo de que un pico lleve T a 0 está en la primera fase del lr, porque un pico mueve T según el
-  lr vivo; en 3D vale igual, con las mismas constantes.
-- **`LAMBDA_INIT = 0.1`.**
+- **Origen:** aprender `T` (tiempo total de parada, $S$ pasos de $T/S$) y `lmbda` (peso del dato) con
+  pared en `0` es **[TDV original]**; la regla de inicialización `T_INIT = 8 * DELTA_ADAM` es
+  **[Propia]** (los autores no publicaron sus valores iniciales: el `0.001` que aparece guardado en
+  el `config` de sus `.pth` no sirve para arrancar y llevó `T` a `0` en tres corridas).
+- **`DELTA_ADAM = LR / sqrt(1 - BETAS[1]) = 0.01265` (`L50`):** ante un pico aislado de gradiente de
+  cualquier magnitud $G \gg 1$, el primer momento de Adam salta como $(1 - \beta_1) G$ y el segundo
+  como $\sqrt{1 - \beta_2}\,G$, de modo que $G$ se cancela y el paso efectivo sobre cualquier
+  parámetro vale a lo sumo $\text{lr}\cdot\frac{1-\beta_1}{\sqrt{1-\beta_2}} < \frac{\text{lr}}{\sqrt{1-\beta_2}} = \delta_{\text{Adam}}$,
+  proporcional al `lr` vigente. Por eso el peligro de clavar `T` en `0` (donde el modelo colapsa a la
+  identidad $x_S = z$) ocurre en la primera fase del `lr`.
+- **`T_INIT = 8 * DELTA_ADAM ≈ 0.1012` y `LAMBDA_INIT = 0.1` (`L51–53`):** con `8·δ`, la réplica 2D a
+  $10^5$ iteraciones en `referencia` alcanzó **31.547 dB** en CBSD68 ($\sigma = 25$) frente a los
+  **31.53 dB** publicados. Bajar `T_init` no tiene un piso duro sino un costo gradual en rechazos (en
+  2D a $10^5$: `2·δ` dio $-0.011\text{ dB}$ y $1.99\times$ rechazos; `1.1·δ`, $-0.022\text{ dB}$ y
+  $4.7\times$; `test_regla_2delta` exige $\ge 2\delta$ como margen de higiene).
+- **Gauge e invariantes:** `T` aislado no se compara entre redes; lo efectivo es $T\cdot\|\nabla R\|$
+  y $\lambda\cdot\|x - z\|$. En denoising puro $\lambda$ es casi plana (poner $\lambda = 0$ en el
+  checkpoint oficial baja apenas $0.033\text{ dB}$).
 
 ### DISYUNTOR DE LOTES
 
-‖g‖ vale ~10² en una corrida 2D sana; de una iteración a la otra puede saltar 400×, y llega a
-~10¹³. No es un bug (`tests/test_gradient.py` compara el gradiente con autograd): unos pocos lotes
-de ‖g‖ moderado llevan los pesos a una cuenca mala, donde todo lote da un ‖g‖ enorme y de la que no
-se sale solo.
+**100 % [Propio]** (`L55–62`, `L110–140`, `L279–312`). En una corrida 2D sana `‖g‖` ronda $10^2$,
+pero de una iteración a otra puede saltar $400\times$ y llegar a $10^8\text{–}10^{13}$ con la pérdida
+todavía normal. No es un error de código (`tests/test_gradient.py` verifica el gradiente contra
+diferencias finitas en `float64`): unos pocos pasos aceptados con `‖g‖` moderado ($\le 510$) empujan
+los pesos a una región de alta curvatura del esquema desenrollado donde todo lote subsiguiente explota.
 
-- **Un rechazo saltea `opt.step()`:** el lote no entra en `m` ni en `v`, los promedios móviles de
-  Adam del gradiente y de su cuadrado. Un clip no alcanza: Adam divide `m` por √v y la escala se
-  cancela.
-- **`rechaza_lote`** rechaza si ‖g‖ no es finito, si pasa la cota absoluta, si pasa `--guard` veces
-  la mediana de las últimas `GUARD_VENTANA` normas aceptadas (con la ventana llena) o si `amp` pasa
-  `--guard-amp`. Sin rechazos no toca la aritmética, y ninguna bandera deja pasar un ‖g‖ no finito.
+Por qué **no sirve `clip_grad_norm_`** y sí el par **rechazo + rebobinado**:
+- Un clip escala todos los gradientes por el mismo factor, pero Adam divide $m$ por $\sqrt{v}$ y
+  cancela gran parte de la escala; además el lote malo igual contamina $m$ y $v$.
+- Rechazar un lote saltea `opt.step()` (no toca pesos ni momentos de Adam y tampoco mete ese `‖g‖` en
+  la ventana `escala`, para que un pico no infle su propio umbral, `L117–120`).
+- Pero cuando `‖g‖` explota en `it`, el daño lo hizo el paso aceptado en `it - 1` o antes: por eso
+  hace falta **`respalda` / `rebobina`**, que guarda en RAM copia profunda de `model.state_dict()`,
+  `opt.state_dict()` y `escala`, y al acumular `GUARD_SEGUIDOS` rechazos seguidos restaura ese punto
+  y continúa sorteando lotes frescos.
+- **Trampa de PyTorch en `rebobina` (`L135–138`):** `opt.load_state_dict(...)` adopta referencias a
+  los tensores recibidos; si no se le pasa `copy.deepcopy(respaldo[1])`, los pasos siguientes mutan
+  en vivo el respaldo guardado (`tests/test_disyuntor.py`). Además `rebobina` preserva el `lr` actual
+  de `param_groups` para no deshacer un halving ocurrido entre el respaldo y el rebobinado.
 
-Cada número, medido en BSDS:
-
-- **`GUARD_RATIO = 5`:** los lotes que meten a una corrida en la cuenca mala van a 7.70–8.97× la
-  mediana (tres medidos); 5 queda debajo y rechaza el 0.15 % de los sanos (318 de 205 829,
-  `tests/test_disyuntor.py`).
-- **`GUARD_VENTANA = 100`:** mediana y no media exponencial: al arrancar, ‖g‖ sube de ~26 a ~830
-  en doce iteraciones y una EMA lo rechazaría. Un pico no sube su propio umbral.
-- **`GUARD_ABS = 1e4`:** la única prueba armada en las 100 primeras iteraciones. Separa excursiones
-  que se resuelven solas (≤ 6 113) de las que no (≥ 1.97·10⁵).
-- **`GUARD_LIMPIAS = 3`:** aceptadas seguidas que pide el respaldo, porque en un estallido hay
-  aceptadas sueltas (hueco máximo 1).
-- **`GUARD_RESPALDO = 250`:** iteraciones desde el respaldo anterior, contadas desde él y no por
-  múltiplos de `it`: con múltiplos, una corrida que se daña antes del primero se queda sin respaldo.
-- **`GUARD_SEGUIDOS = 25`:** rechazos seguidos que rebobinan; un tramo sano llega a 18.
-
-En 3D no hay cota absoluta, la razón es 10 y el respaldo se refresca cada 50 iteraciones, sólo
-con el relativo armado (DISYUNTOR EN 3D).
-
-- **El rebobinado.** Rechazar llega un paso tarde: ‖g‖ se mide en los pesos de ahora. Por eso
-  `respalda` copia en RAM pesos, `m`, `v` y ventana (~4.5 MB en el 2D; derivado, ~14 MB con los
-  1.16 M parámetros del 3D), y a `GUARD_SEGUIDOS` rechazos seguidos `rebobina` vuelve ahí y sigue
-  con lotes nuevos.
-- **`it` y el calendario no retroceden:** `rebobina` restaura Adam pero conserva el lr vigente,
-  porque el `state_dict` del optimizador trae el lr del respaldo y deshacía un halving cruzado
-  (`test_un_rebobinado_que_cruza_un_hito_no_deshace_el_halving`).
-- **Restaura una copia:** `opt.load_state_dict` adopta los tensores que recibe, así que sin ella los
-  pasos siguientes mutan el respaldo y el segundo rebobinado al mismo deja a Adam como estaba
-  (`test_el_segundo_rebobinado_al_mismo_respaldo_tambien_devuelve_adam`).
-- **`--guard-amp`** prueba amp = ‖p_0‖/‖p_S‖, con p_s = ∂L/∂x_s (no la clave `amp` de `MODES`);
-  sana, mediana 0.697 en cinco trazas 2D instrumentadas. Viene apagada: alarga el backward hasta
-  x_0, y en los eventos medidos ‖g‖ dispara igual o antes.
+Constantes medidas en 2D (BSDS400):
+- **`GUARD_RATIO = 5.0`:** las entradas a la cuenca mala ocurrieron a $7.70\text{–}8.97\times$ la
+  mediana; `5.0` corta antes y sólo descarta el $0.15\,\%$ de lotes sanos ($318 / 205\,829$).
+- **`GUARD_VENTANA = 100`:** mediana móvil (nunca EMA: en las primeras 12 iteraciones `‖g‖` sube
+  naturalmente de $\sim 26$ a $\sim 830$ y una media exponencial se auto-bloquearía).
+- **`GUARD_ABS = 1e4`:** protege las primeras 100 iteraciones en 2D mientras la ventana se llena
+  (separa excursiones transitorias $\le 6\,113$ de roturas $\ge 1.97\cdot 10^5$). En 3D se apaga
+  (`DISYUNTOR EN 3D`).
+- **`GUARD_LIMPIAS = 3`, `GUARD_RESPALDO = 250`, `GUARD_SEGUIDOS = 25`:** exige 3 aceptadas seguidas
+  y 250 iteraciones desde el último respaldo (no múltiplos de `it`), y rebobina a los 25 rechazos
+  consecutivos (la racha sana máxima observada en BSDS fue 18).
+- **`--guard-amp` (`inf` por defecto):** mide $\|\partial\mathcal{L}/\partial x_0\| /
+  \|\partial\mathcal{L}/\partial x_S\|$; apagada porque obliga a pedir gradiente en `noisy`
+  (desactivando el ahorro de memoria o alargando el backward hasta $x_0$) y `‖g‖` avisa igual o antes.
 
 ### MODOS DE EJECUCIÓN
 
-Misma receta; cambian precisión, velocidad y reproducibilidad. Cada entrada de `MODES` fija:
+**100 % [Propio]** (`MODES` en `L74–78` y `prepara_backend` en `L96–108`). La misma receta con tres
+puntos en el frente velocidad–reproducibilidad:
 
-- **`amp`:** dtype de autocast: bf16 (7 bits de mantisa) en `rapido`, `None` en los otros dos.
-- **`tf32`:** convoluciones y matmuls en TF32 (10 bits) en `intermedio`; si no, fp32 IEEE.
-- **`deterministic`:** kernels deterministas, sin sumas atómicas cuyo orden varía entre corridas.
-- **`benchmark`:** cuDNN cronometra y elige el algoritmo de convolución: dos corridas idénticas
-  pueden elegir distinto y separarse desde la iteración 1–2.
+| Modo | `amp` (autocast) | `tf32` | `deterministic` | `cudnn.benchmark` | Uso |
+|---|---|---|---|---|---|
+| `rapido` | `torch.bfloat16` | `False` | `False` | `True` | **Default en 3D** ($16\text{–}21\times$ más rápido por vóxel que `referencia`; en 2D a $10^5$ dio $31.546$ vs $31.547\text{ dB}$). |
+| `intermedio` | `None` (fp32) | `True` | `False` | `True` | Aísla el efecto de `bfloat16` frente a TF32 manteniendo `benchmark`. |
+| `referencia` | `None` (fp32 IEEE) | `False` | `True` | `False` | **Default en 2D y en tests exactos:** repite `traza.npy` bit a bit y hace exacto `--checkpointing`. |
 
-Sólo `referencia`, fp32 IEEE de 23 bits, apaga `benchmark` y repite bit a bit; es también el único
-modo donde `--checkpointing` (recomputar el forward en el backward) es exacto. cuDNN trae TF32
-encendido de fábrica, así que `main` fija `fp32_precision` a mano en los dos backends. En 3D el
-default es `rapido`: `referencia` cuesta ~21× por vóxel (bitácora, «Costo y memoria»).
+Detalle en `prepara_backend` (`L105–107`): PyTorch/cuDNN trae TF32 encendido de fábrica en Ampere+,
+así que hay que fijar explícitamente `fp32_precision = "ieee"` tanto en `cudnn.conv` como en
+`cuda.matmul`; si no, una corrida «fp32» sigue truncando mantisas a 10 bits.
 
 ### OPTIMIZADOR
 
-Adam con un solo grupo y `LR = 4e-4` para todo, como en el paper; bajar el lr de T y λ por
-separado creó un modo de fallo nuevo (AGENTS.md, regla 1). El lr se divide por 2 en cada hito.
+- **Un solo grupo de Adam con `LR = 4e-4` y `BETAS = (0.9, 0.999)` [TDV original, sec. 5.1]:** poner
+  un `lr` menor separado para `T` y `lmbda`, un piso `t_min > 0` o un warmup lineal desde cero se
+  probaron y descartaron (crearon modos de fallo nuevos o no redujeron la tasa de eventos; Regla 1).
+- **Calendario:** en `train.py` usa `MultiStepLR` partiendo a la mitad cada `25_000` iteraciones
+  (`25k/50k/75k/100k`, como el paper; tras la `50_000` en 2D sólo sumó $+0.030\text{ dB}$ en $18.8\text{ h}$).
+  En `train3d.py` no se usa `MultiStepLR`: el `lr` se calcula como función pura de la iteración y lo
+  gobierna la meseta (`CALENDARIO DEL LR`).
 
-- **En `train.py`** el primer hito es `--lr-halve-start` (0 lo pone en `--lr-halve-every`), los
-  demás van cada `--lr-halve-every`, y `--lr-halvings` les pone tope, con `MultiStepLR` avanzando
-  después del paso. Con 10⁵ iteraciones son 25k/50k/75k/100k, el StepLR del paper; con las 10 000
-  del default (`ITERACIONES_TANDA`), ninguno.
-- **En `train3d.py`** los hitos por defecto son los mismos (`range(LR_HALVE_EVERY, …)`, o
-  `--hitos`), y `lr_en(it, hitos)` reproduce el lr de `MultiStepLR` iteración por iteración: con un
-  hito en 25 000, la 25 000 usa 4e-4 y la 25 001, 2e-4.
-- **Entre dos hitos conviene dejar varias veces la memoria de Adam**, 1/(1−β₂) = 1000 iteraciones.
-- **Adelantar los hitos sirve en 2D** porque el final rinde poco (de 50 000 a 100 000, +0.030 dB
-  en 18.8 h), pero los números no se trasladan al 3D: un parche de 48³ tiene 4.26× los valores de
-  uno de 93²·3, y el modelo 3.0× los parámetros (bitácora, «El modelo y la receta 3D»).
+---
+
+## train3d.py
+
+`train3d.py` (`L1–2001`, **100 % [Propio]** apoyado en la receta base de `train.py`) está escrito
+sin clases auxiliares: cada función aparece definida antes de quien la invoca, así que se puede leer
+**desde `main()` (`L1933`) hacia arriba** o **de arriba abajo siguiendo sus cuatro grandes tramos**:
+
+| Líneas | Tramo en `train3d.py` | Qué contiene |
+|---|---|---|
+| `L57–184` | **Constantes por tema** | `RECETA 3D`, `MEMORIA`, `DISYUNTOR EN 3D`, `RE-ENTRENAR`, `CONTROL EN CALIENTE`, `DATOS`, `EVALUACIÓN QSM`, `VALIDACIÓN`, `MESETA`, `REANUDACIÓN` (`LIBRES`, `CALENDARIO`), `TRAZA`. |
+| `L186–886` | **Piezas puras y estado** | `vnet_config3d` (`L188`), modelo y partición de VRAM (`L201–256`), `lr_en`, `paso_meseta` y `paso_rampa` (`L261–333`), `aplica_control` (`L360`), escritura atómica y `aparta` (`L398–453`), envoltorios QSM (`evalua_qsm`, `evalua_targets`, `L458–639`), `sonda_vram` (`L644`), CLI `opciones` (`L728`) y los namespaces `corrida_nueva` / `corrida_desde_estado` (`L825–885`). |
+| `L888–1312` | **Pasos de armado de `main`** | `completa_receta` (`L890`), `revisa_banderas` (`L920`), `elige_micro_lote` (`L975`), `lee_estado` (`L1010`), `arma_modelo` (`L1056`), `carga_adam` (`L1078`), `lotes_por_epoca` y `arma_entrenamiento` (`L1102–1174`), `arma_validacion` (`L1177`), `prepara_salida` (`L1193`), `imprime_arranque` (`L1215`), `abre_seguimiento` (`L1291`), `restaura_generadores` (`L1306`). |
+| `L1314–2001` | **El bucle, validación y cierre** | `gradiente_del_lote` (`L1316`), `responde_trabada` y `sondea` (`L1410–1450`), `aplica_disyuntor` (`L1453`), `registra_progreso` (`L1499`), `valida_denoising` / `valida_niveles` / `valida_ganancias` / `valida_sim2` / `aplica_meseta` / `valida_qsm` / `aplica_rampa` / `valida` (`L1518–1753`), `guarda_estado` (`L1756`), `lr_vigente` y `lee_control` (`L1772–1831`), `entrena` (`L1834`), `cierra` (`L1891`) y `main` (`L1933`). |
+
+### BUCLE
+
+El diseño separa toda la corrida en dos `SimpleNamespace`:
+- **`piezas` (`L1980`):** todo lo que se arma una sola vez en `main()` (modelo, optimizador,
+  datasets, iterador de lotes, sujetos COSMOS y Sim2 en CPU, conexión a W&B).
+- **`corrida` (`corrida_nueva`, `L825`):** todo lo mutable que evoluciona iteración a iteración y
+  viaja serializado dentro de `estado-<it>.pth`.
+
+**Orden delicado al final de `main()` (`L1987–1993`):**
+1. Primero `piezas.lotes = iter(loader)`: arranca los procesos worker de `DataLoader` (que consumen
+   una semilla del RNG global de PyTorch).
+2. Recién después `abre_seguimiento(...)`: así los workers **no se forkean con los hilos internos de
+   `wandb` ya vivos** (evita cuelgues de multiprocessing).
+3. Por último `restaura_generadores(estado)` si hay `--reanudar`: restaura `rng_cpu` y `rng_cuda`
+   exactamente al punto posterior a `iter(loader)`, logrando reanudación bit a bit.
+
+**Qué hace cada iteración `it` en `entrena(piezas, corrida, t0)` (`L1834–1888`):**
+1. `lee_control` (`L1839`): hace un único `stat()` sobre `<out>/control.json` y sólo lo parsea si
+   cambió su `mtime_ns`.
+2. Fija `grupo["lr"] = lr_vigente(...)` (`L1842`): calendario + meseta $\times$ rampa $\times$
+   `control.json`.
+3. `gradiente_del_lote` (`L1845`): corta el lote con `torch.split` en `piezas.tamanos`, sortea ruido
+   (y ganancia/máscara de borde si corresponden), corre forward+backward micro-lote por micro-lote
+   ponderando por `1 / veces` y mide `g_micro` tras el primer backward.
+4. `clip_grad_norm_` mide `gnorm` sin recortar (`args.clip = inf`). Si `corrida.sondeo > 0` (tras un
+   destrabado), `sondea` registra `gnorm` sin dar paso; si no, `rechaza_lote` evalúa el disyuntor.
+5. Escribe las columnas `0..4` de `traza` antes del paso, ejecuta `opt.step()` si no fue rechazado,
+   llama siempre a `model.project_()`, ejecuta `aplica_disyuntor` y completa las columnas `5..13`.
+6. Cada `LOG_CADA = 25` imprime progreso y manda a W&B; cada `EVAL_CADA = 500` (y en la última)
+   ejecuta `valida`; cada `GUARDAR_CADA = 500` (después de validar, o al cortar) escribe
+   `estado-<it>.pth`.
+7. **Único `break` del bucle (`L1887`):** `if corrida.corte: break` (cortado por la meseta). No
+   corta por `NaN`, rechazos, fallos de W&B ni fallos del ADMM (`valida_denoising` sí propagaría un
+   OOM propio si ni $128^3$ entrara en memoria).
+
+### RECETA 3D
+
+`completa_receta` (`L890–918`) combina las constantes heredadas de `train.py` con las reglas 3D:
+
+- **Regla de raíz cuadrada de Adam al cambiar `--lote` (`L902–906`):** con $\kappa = \text{lote} / 32$
+  (Malladi et al., NeurIPS 2022, def. 5.2), escala $\text{lr} = 4\cdot 10^{-4}\sqrt{\kappa}$ y
+  $1 - \beta_i \mapsto \kappa(1 - \beta_i)$ ($\varepsilon$ no se toca porque sólo actúa donde
+  $v \sim 10^{-16}$). Mantiene la misma SDE límite de Adam (con lote 48: $\text{lr} \approx
+  4.90\cdot 10^{-4}$, $\beta_1 = 0.85$, $\beta_2 = 0.9985$; con lote 32 recupera `LR` y `BETAS`
+  exactos).
+- **`T` y `λ` iniciales atados a $\delta = \text{lr}/\sqrt{1-\beta_2}$ (`L909–913`):**
+  `t_init = 8 * delta` y `lambda_init = 0.1 * (delta / DELTA_ADAM)`. Como la regla de raíz cuadrada
+  deja $\delta$ invariante ($\sqrt{\kappa}/\sqrt{\kappa} = 1$), al escalar `--lote` quedan en `T_INIT`
+  (`0.1012`) y `0.1`; si se cambia `--lr` a mano, acompañan proporcionalmente el paso máximo de Adam.
+- **Lo propio del 3D frente a `train.py` (`L60–68`):**
+  - **`PATCH_SIZE = 48`:** óptimo de costo por vóxel medido en `rapido` en la RTX 5070 Ti ($2.26\,\mu\text{s}$
+    a $48^3\times 4$, contra $2.77$ a $32^3\times 4$ y $2.36$ a $64^3\times 1$; $64^3\times 2$ no
+    cabe en 16 GB).
+  - **`LOTE = 32`:** mismo tamaño de lote del paper ($32 \times 48^3 = 3.54\text{ M}$ vóxeles,
+    $4.26\times$ los valores de $32 \times 93^2 \times 3$ en 2D).
+  - **`EVAL_CADA = GUARDAR_CADA = 500`:** 2 épocas exactas de 250 iteraciones con `lista_train_8000.txt`
+    y lote 32 (con lote 48 una época son 166 iteraciones y se pasa `--eval-every 498 --guardar-cada 498`,
+    3 épocas). Validar y guardar estado juntos permite abrir ramas desde cualquier evaluación.
+  - **`--mode rapido` (`bfloat16`) por defecto:** en 3D `referencia` cuesta $\sim 21\times$ por vóxel
+    ($47.9$ vs $2.26\,\mu\text{s}$). En la 5070 Ti con micro-lote 2–3 rinde $\sim 9\text{ s/it}$ sin
+    contar las evaluaciones QSM. Un `estado-<it>.pth` ocupa $\sim 47\text{–}51\text{ MB}$ (pesos +
+    Adam triplicados entre corrida, respaldo y validado, más `best.pth`, `best_qsm.pth` y `traza`).
+
+### MEMORIA
+
+`vram_predicha` (`L201–211`) estima el pico de `max_memory_allocated` del entrenamiento (sin QSM):
+$$\text{VRAM (GiB)} = \text{FIJA} + n \cdot P^3 \cdot \text{por\_vóxel}(\text{modo}, \text{ckpt}, S) \cdot \frac{\text{features}}{32},$$
+ajustado sobre la RTX 5070 Ti (`FIJA = 0.61`):
+- **Sin `--checkpointing`:** `3.19e-5` GiB/vóxel en `rapido` y `7.0e-5` en `intermedio`/`referencia`
+  (escala linealmente con `--pasos / 10`).
+- **Con `--checkpointing` (`L209–210`):** `3.4e-6` en `rapido` y `5.6e-6` en `referencia`, **más
+  `POR_VOXEL[modo, False] / STEPS`** cuando `--guard-amp` es `inf` (porque el paso $s=1$ no lleva
+  `requires_grad` en $x_0$ y guarda sus activaciones; ver `ddr/model.py` arriba). Reduce la VRAM
+  $\sim 5\times$ ($\sim 9\times$ con `--guard-amp`).
+- **`MARGEN = 0.10` (`L82`, supuesto) y `elige_micro_lote` (`L975–1007`):** el presupuesto es
+  `min(--vram-gb, total_tarjeta)` (`VRAM_GB = 96.0` por defecto, pensado para la RTX PRO 6000
+  Blackwell). Si `--vram-gb` es menor que la tarjeta, fija `set_per_process_memory_fraction` para
+  preferir un OOM propio antes que invadir memoria ajena. En 15.45 GiB (5070 Ti) elige micro-lote 3
+  ($11.19\text{ GiB}$ predichos vs $11.47$ medidos); en 96 GiB elige 16 ($57.1\text{ GiB}$).
+- **`--sonda-vram` (`sonda_vram`, `L644–721`):** mide empíricamente en la tarjeta real todos los
+  candidatos de `tamanos_utiles(--lote)` corriendo `SONDA_ITERACIONES = 4` iteraciones compiladas
+  (descarta la primera que compila, `SONDA_DESCARTADAS = 1`), sube `recompile_limit` de Dynamo y
+  escribe `sonda-vram.json` con GiB medidos y `s_por_parche`. No corre la evaluación QSM (que en
+  COSMOS $160^3$ pide $5.19\text{ GiB}$ en `rapido`; si diera OOM, `evalua_qsm` lo atrapa sin matar
+  el entrenamiento). Con `--features 48` la parte fija sube cuadráticamente ($\sim 0.4\text{ GiB}$
+  extra no modelados), por lo que conviene correr siempre `--sonda-vram` en una tarjeta nueva.
+
+### CALENDARIO DEL LR
+
+`lr_en` (`L261–264`) y `lr_vigente` (`L1772–1777`). A diferencia de `train.py` (donde el `lr` vive
+dentro del estado de `MultiStepLR`), en `train3d.py` el optimizador no tiene scheduler y el `lr` se
+recalcula **desde cero al inicio de cada iteración**:
+$$\text{lr\_vigente}(\text{it}) = \text{lr} \cdot \text{bajada}^{\#\{h \in \text{hitos} + \text{meseta.hitos} \,:\, h \le \text{it}-1\}} \cdot \text{rampa.factor} \cdot \text{control.lr\_factor}.$$
+Con esto, ni un rebobinado ni una reanudación arrastran jamás un `lr` viejo en `opt.param_groups`, y
+una rama puede cambiar libremente las banderas de `CALENDARIO`. `--hitos` viene vacío por defecto:
+toda bajada automática proviene de la meseta, de `responde_trabada` o de `lr_mitad` en `control.json`.
+
+### MICRO-LOTES
+
+`particion` (`L214–219`) y `tamanos_utiles` (`L222–224`). El micro-lote no necesita dividir a
+`--lote`: `particion(lote, micro)` divide el lote en `ceil(lote / micro)` trozos casi iguales
+(`particion(32, 12) -> [11, 11, 10]`), y `micro_lote_auto` elige sólo entre `tamanos_utiles` (para
+32: `[1, 2, 3, 4, 5, 6, 7, 8, 11, 16, 32]`), porque pedir 12 haría las mismas 3 pasadas que 11
+gastando más pico de VRAM.
+
+En `gradiente_del_lote` (`L1326–1368`), cada trozo de tamaño $n_i$ divide su pérdida por
+`veces = lote / len(trozo)`, promediando exactamente cada parche con peso $1/\text{lote}$ aunque los
+trozos sean desiguales (`test_un_lote_en_trozos_desiguales_es_el_mismo_lote`). Como dos tamaños de
+trozo distintos compilan dos grafos de `R.grad` (`dynamic=False`), `arma_modelo` (`L1074`) sube
+`torch._dynamo.config.recompile_limit` a 16.
+
+### SOBREAJUSTE
+
+`--sobreajuste` (`L924–926`, `L1162–1163`, `L1843–1844`) es la prueba rápida de sanidad del grafo:
+fija un único lote de `--lote` parches en `arma_entrenamiento` y resetea `noise_gen` a la misma
+semilla en cada iteración. Apaga las cotas del disyuntor (`guard = guard_abs = inf`), las épocas y la
+meseta: si el disyuntor rechazara ese lote fijo, la iteración siguiente recibiría exactamente el
+mismo lote y ruido y quedaría en un lazo infinito (sigue activo el rechazo de `NaN`/`Inf`). Registra
+`psnr_lote` en `history.json`.
+
+### MESETA
+
+`paso_meseta` (`L272–301`) y `aplica_meseta` (`L1643–1673`). Como el PSNR no distingue buenos de
+malos priores PnP, el calendario de `lr` lo gobierna la evaluación QSM en COSMOS:
+- Mira **`nrmse_min_pct`** (el menor NRMSE alcanzado a lo largo de la trayectoria del ADMM, al mejor
+  `target_std`), no el NRMSE final, que cuando el ADMM semiconverge salta decenas de puntos de una
+  evaluación a otra mientras el mínimo varía $< 1\text{ pp}$.
+- **Doble condición con PSNR (`--meseta-psnr`, `True` por defecto, `L284–297`):** para bajar el `lr`
+  (`×LR_BAJADA = 0.5`), exige `MESETA = 2` evaluaciones QSM seguidas sin récord de `nrmse_min_pct`
+  **y a la vez** `2` sin récord del PSNR cerebral que elige `best.pth` (sin esta guarda, una meseta
+  temprana del NRMSE partió el `lr` 4 veces mientras el PSNR seguía subiendo $+1.5\text{ dB}$).
+- **Sin umbral mínimo de mejora:** simulaciones Monte Carlo mostraron que exigir una mejora de $1\sigma$
+  triplica las bajadas falsas.
+- **`--meseta-desde` (`L1714`):** ignora evaluaciones tempranas para la meseta (donde una red casi
+  sin entrenar suele tener accidentalmente un mínimo inicial aceptable que bloquearía futuros récords),
+  aunque `best_qsm.pth` sí mira toda la corrida.
+- **Gracia y corte (`L290, L298–301`):** mientras sube la rampa de `--pesos` o hasta `gracia_hasta`
+  de `control.json`, las evaluaciones sin récord no suman paciencia (pero un récord sí actualiza el
+  mejor). Agotadas `MESETA_MITADES = 5` bajadas (sumando meseta, `TRABADA` y `lr_mitad`), la
+  siguiente meseta marca `corrida.corte = it`, guarda estado y corta limpiamente el bucle dejando
+  `corte` documentado en `estado.json` (censura explícita para no distorsionar análisis de trazas).
+
+### REANUDACIÓN
+
+`lee_estado` (`L1010–1053`), `corrida_desde_estado` (`L872–885`) y `guarda_estado` (`L1756–1769`).
+Cada `estado-<it>.pth` es **autónomo**: contiene pesos, Adam, `CUENTAS` y `NUEVAS_DE_LA_CORRIDA` del
+disyuntor/sondeo/rampa/control, `traza[:it]`, `history`, `qsm_hist`, copias completas de `best.pth`
+y `best_qsm.pth`, y los estados de los tres generadores (`noise_gen`, `rng_cpu`, `rng_cuda`). Por eso
+se puede abrir una rama (`--reanudar` apuntando a otro `--out`) aun mientras el tronco sigue corriendo.
+
+- **Contrato de banderas (`L1018–1032`):** en el mismo `--out` sólo pueden cambiar las banderas de
+  `LIBRES` (iteraciones, cadencias, memoria/micro-lote, seguimiento, evaluación QSM y umbrales del
+  disyuntor); en una rama (otro `--out`) también `CALENDARIO`. Cualquier cambio de receta (lote,
+  `--ciego`, `--fraccion-borde`, `--aug-ganancia`, `lr`, `betas`) es rechazado antes de arrancar.
+  `ANTES_DE_LA_BANDERA` y `RETIRADAS` mantienen compatibilidad con estados viejos, pero un estado sin
+  `mascara_cerebro=True` se rechaza.
+- **Cambio de tarjeta / micro-lote (`L1042–1052`):** si cambia `micro_lote` (p. ej. pasar de 16 GB a
+  96 GB), `lee_estado` avisa qué deja de ser bit a bit: cambia el orden de suma en float32 y, con
+  `--ciego`, también el sorteo de ruido porque `add_noise_ciego` sortea `sigmas` micro-lote por
+  micro-lote (en `--sigma` fijo con $48^3$ múltiplo de 16 el ruido coincide). En el mismo hardware y
+  modo `referencia`/`cpu`, reanudar es idéntico bit a bit (`test_reanudar_da_la_misma_corrida_bit_a_bit`).
+
+### DIRECTORIO DE SALIDA
+
+`prepara_salida` (`L1193–1212`) y `aparta` (`L412–430`) reconcilian `--out` con el estado elegido al
+arrancar:
+- Borra `estado.json` (mientras una corrida entrena o si murió por señal externa, `estado.json` **no
+  existe**).
+- Reescribe `config.json` (con el `micro_lote` efectivo resuelto y `commit` de `git`), `history.json`,
+  `qsm.jsonl` y `traza.npy` truncados exactamente hasta `it0`.
+- Si en `--out` había un `last.pth`, `best.pth` o `best_qsm.pth` posterior (de un tramo abortado o
+  descartado), **no lo borra**: `aparta` lo renombra a `<nombre>-descartada-<it>.pth` y repone el
+  vigente desde el estado. Todas las escrituras de `.npy` y `.pth` pasan por archivo `.tmp` +
+  `replace` atómico (`guarda_traza`, `guarda_pth`, `L398–409`).
+
+### TRAZA
+
+`traza.npy` (`float64`, `COLUMNAS = 14`, `L178–184`, `L1860–1870`), una fila por iteración. Las
+columnas `0..9` coinciden en posición y significado con las de `train.py`:
+
+| Col. | Clave W&B (`seguimiento.COLUMNAS_TRAZA`) | Qué registra y cuándo se mide |
+|---:|---|---|
+| `0` | `train/loss` | Pérdida media del lote (antes de `opt.step()`). |
+| `1`, `2` | `train/T`, `train/dT` | Valor de `T` que produjo esa pérdida y $\partial\mathcal{L}/\partial T$. |
+| `3`, `4` | `train/lambda`, `train/dlambda` | Valor de `lmbda` y $\partial\mathcal{L}/\partial\lambda$. |
+| `5` | `train/grad_norm` | Norma global `‖g‖` del lote completo sin recortar. |
+| `6` | `train/grad_mediana` | Mediana móvil de la ventana del disyuntor contra la que se comparó. |
+| `7` | `train/amp` | Amplificación adjunta $\|p_0\|/\|p_S\|$ (`NaN` si `--guard-amp` es `inf`). |
+| `8` | *(acumulada en `train/rechazos`)* | `1` si no hubo `opt.step()` (rechazo o iteración de `sondeo`), `0` si dio paso. |
+| `9` | *(acumulada en `train/rebobinados`)* | `1` si en esa iteración se rebobinó al respaldo. |
+| `10` | `train/grad_norm_micro` | `‖g‖` tras el primer micro-lote multiplicada por `veces` (con la col. `5` estima offline el *gradient noise scale* de McCandlish et al., 2018; si `micro_lote == lote`, iguala a la `5`). |
+| `11` | `train/lr` | `lr_vigente` efectivamente usado en esa iteración. |
+| `12` | `train/iteracion_efectiva` | `it - corrida.descartadas` (iteraciones netas descontando tramos rebobinados). |
+| `13` | `train/sigma_medio` | `--sigma`, o la media de los $\sigma$ sorteados en el lote con `--ciego`. |
+
+### DISYUNTOR EN 3D
+
+`aplica_disyuntor` (`L1453–1496`) reutiliza `rechaza_lote`, `respalda` y `rebobina` de `train.py`,
+pero cambia tres parámetros para 3D (`L88–90`, `L914`):
+1. **`GUARD_3D = 10.0` (en vez de `5.0`):** en 3D con ruido ciego aparecen escalones benignos de
+   `5–12×` la mediana con pérdida sana (con `5.0` rebobinaba cada ~93 iteraciones; con `10.0` los
+   lotes sanos pasan y los estallidos reales saltan $> 1\,000\times$).
+2. **Sin cota absoluta (`args.guard_abs = inf`, fijo en `completa_receta`):** en las primeras 100
+   iteraciones en 3D la red produce picos transitorios de $10^4\text{–}4.8\cdot 10^7$ que se
+   acomodan solos; rechazarlos congelaba los pesos y rebobinaba en bucle a la iteración 3. En el
+   arranque 3D sólo se rechaza lo no finito (`NaN`/`Inf`).
+3. **`GUARD_RESPALDO_3D = 50`, y sólo cuando el detector relativo ya está armado (`L1462–1468`):** el
+   primer respaldo se toma a las `GUARD_LIMPIAS = 3` aceptadas; después, sólo se refresca cada 50
+   iteraciones si la ventana ya tiene las 100 muestras y el disyuntor está encendido (evita pisar el
+   respaldo con pesos rotos si el disyuntor se apagó o la ventana está vacía).
+
+### CORRIDA TRABADA
+
+**100 % [Propio]** (`responde_trabada` en `L1410–1429` y `sondea` en `L1432–1450`).
+Una corrida queda **`TRABADA`** cuando sufre **dos rebobinados seguidos al mismo respaldo**
+(`corrida.it_rebobinado > corrida.it_respaldo`, `L1476`) sin haber logrado refrescarlo en el medio.
+
+**Por qué ocurre:** el respaldo rodante de 50 iteraciones sólo mira que `‖g‖` no haya superado `10×`
+la mediana; si `‖g‖` subió gradualmente con pasos aceptados (p. ej. de 100 a 310 mientras la ventana
+vieja tenía mediana 32), el respaldo se guarda ya al borde de la inestabilidad con una ventana de
+pesos anteriores, y al rebobinar allí todo lote nuevo vuelve a dar $> 10\times$.
+
+**Qué hace automáticamente `train3d.py` (`--trabada responde`, activo por defecto):**
+1. **Vuelve a `corrida.validado` (`L1413–1418`):** el respaldo tomado en la **última validación de
+   denoising sana** (`valida_denoising`, `L1554`: aquella con $\text{PSNR} \ge \text{best\_psnr} -
+   \text{TOLERANCIA\_PSNR}$, `0.3 dB`), certificado por PSNR real y no sólo por `‖g‖`.
+2. **Parte el `lr` (`mitad_extra`, `L1422`):** agrega un hito más a `corrida.meseta["hitos"]`
+   (consume una de las `MESETA_MITADES = 5`; si se sigue trabando, agota las mitades y corta por
+   meseta).
+3. **Sondea `SONDEO = 20` lotes sin paso de Adam (`L1424`, `sondea` en `L1432`):** mide `‖g‖` en los
+   pesos restaurados y rellena `corrida.escala` con esas 20 normas frescas, calibrando la mediana al
+   estado real al que volvió (en `traza.npy` esas 20 filas llevan col. `8 = 1` y col. `9 = 0`, pero
+   **no** incrementan `corrida.rechazos`).
+- *Alternativa descartada:* detectar deriva de la pérdida: en la falla real la razón de medianas de
+  pérdida llegó a `1.12`, menor que el `1.15` de corridas sanas.
+
+### RE-ENTRENAR
+
+`--pesos <archivo.pth>` (`L1062–1065`, `carga_adam` en `L1078–1099`, `paso_rampa` en `L311–333`,
+`aplica_rampa` en `L1718–1732`) arranca una corrida nueva en `it = 0` sobre pesos ya entrenados con
+otra receta (no confundir con `--reanudar`, que continúa la misma corrida):
+1. **Recupera momentos de Adam (`carga_adam`):** si el `.pth` trae `"optimizer"` y todas las formas
+   coinciden (`estado-<it>.pth` o `best.pth`; `best_qsm.pth` no guarda `optimizer`), carga `m` y `v`
+   conservando las `betas` nuevas (con Adam frío en cero, los primeros $\sim 1/(1-\beta_2) = 1\,000$
+   pasos tienen $|m/\sqrt{v}| \approx 1$ en todas las direcciones y sacan a una red ya convergida de
+   su cuenca).
+2. **Rampa del `lr` (`RAMPA_INICIO = 0.1`):** empieza en $\text{lr}/10$ y duplica el factor (`0.1 ->
+   0.2 -> 0.4 -> 0.8 -> 1.0`) tras cada validación sana (`rebobinados == 0`, fracción de rechazos
+   $\le \text{RAMPA\_RECHAZOS} = 0.05$ y $\text{PSNR} \ge \text{best\_psnr} - 0.3\text{ dB}$). Si en
+   `RAMPA_VALIDACIONES = 10` no llegó a `1.0`, se apaga dejando el factor donde quedó. Mientras la
+   rampa está activa, la meseta queda en gracia. (No contradice haber descartado el warmup desde
+   cero: desde pesos aleatorios no bajó la tasa de eventos; sobre pesos convergidos evita el salto
+   inicial de $-0.57\text{ dB}$ observado sin rampa).
+
+### CONTROL EN CALIENTE
+
+`aplica_control` (`L360–388`) y `lee_control` (`L1780–1831`). Permite ajustar una corrida viva
+escribiendo `<out>/control.json` sin detener el proceso:
+- `lr_factor` (`> 0`, absoluto: escribir `0.5` dos veces mantiene `0.5`).
+- `lr_mitad` (`true`, **consumible**: agrega un hito en `it - 1` que gasta una mitad de la meseta y
+  reescribe atómicamente `control.json` quitando la clave para no aplicarla dos veces).
+- `disyuntor` (`bool`: en `false` sólo rechaza `NaN`/`Inf` y congela el refresco del respaldo).
+- `guard` (`> 1` o `null` para volver a `--guard`).
+- `gracia_hasta` (entero $\ge 0$: silencia la meseta y la alerta de caída de 3 dB hasta esa iteración).
+Un JSON inválido o clave desconocida nunca corta la corrida: imprime `AVISO: control.json: ...`
+(que despierta a `vigila_corrida.py`) y sigue entrenando.
+
+### RUIDO CIEGO Y AUMENTOS
+
+En `completa_receta` (`L915–917`) y `gradiente_del_lote` (`L1333–1350`):
+- **Convención de SNR:** $\text{SNR} = \text{pico}/\sigma$ con pico $= 1.0$ (el percentil 99.5 de
+  cada volumen T1 completo; $\sigma = 25/255$ equivale a $\text{SNR } 10.2$, y $\sigma = 5.1/255$ a
+  $\text{SNR } 50$). Una red 3D entrenada a $\sigma$ fijo se especializa en ese nivel de ruido y
+  falla fuera de él incluso aplicando el reescalado del paper.
+- **`--ciego` (`CIEGO_MIN, CIEGO_MAX = 0.81, 42.0` en escala `0..255`):** sortea un $\sigma$ por
+  parche con distribución **log-uniforme** (igual peso por octava de SNR), cubriendo desde imágenes
+  casi limpias hasta el nivel de artefactos de la primera iteración del ADMM ($\chi_0$).
+- **`--aug-ganancia G` (`L1344–1350`, sólo permitida con `--ciego`):** multiplica limpia y ruidosa de
+  cada parche por $g \sim \text{logU}(1/G, G)$ (manteniendo fijo el SNR) y multiplica su pérdida por
+  $1/g^2$ para medir el error en la escala original. Busca aplanar la sensibilidad a la escala
+  $\alpha$ en QSM: en pruebas cortas con $G = 5$ hizo la red más tolerante a $\alpha$ en Sim2 sin
+  perder su óptimo, a cambio de $+1.5\text{–}2.5\text{ pp}$ en el mejor punto de COSMOS. Con $\sigma$
+  fijo se prohíbe (`revisa_banderas`, `L940`) porque allí $\alpha$ es el único grado de libertad que
+  adapta el nivel de ruido visto por la red.
+
+### MÁSCARA DE CEREBRO
+
+Fija y obligatoria en 3D (`args.mascara_cerebro = True` en `completa_receta`, `L893`; verificada en
+`arma_entrenamiento` `L1128` y `arma_validacion` `L1180` antes de escribir en `--out`).
+Tanto al entrenar como al validar, la red ve **únicamente tejido cerebral** (máscaras
+`deepbet ∩ HD-BET`), tal como en el ADMM donde recibe $M\cdot v$:
+- Con parches interiores (`--fraccion-borde 0`), cada cubo $48^3$ está a $\ge 1$ vóxel hacia adentro
+  del borde (cubre el $66\,\%$ del volumen cerebral y el $18.5\,\%$ de la corteza a $\le 6\text{ mm}$).
+- **Por qué es obligatoria también en validación:** cuando se validaba sobre el recorte $128^3$ con
+  cráneo y aire, una red que sólo había visto cerebro divergía afuera y propagaba el artefacto hacia
+  adentro ($7.6\text{ dB}$ medidos en el cerebro frente a $41.1\text{ dB}$ enmascarando la entrada),
+  arruinando la elección de `best.pth` y la meseta.
+
+### CUBOS DE BORDE
+
+`--fraccion-borde [F]` (`FRACCION_BORDE = 0.3` si se pasa sin número; `ddr/data3d.py:116–163`,
+`train3d.py:1330–1364`). Enseña a la red la discontinuidad real del borde de la máscara del ADMM:
+- La fracción `F` de los parches se toma de cubos que cruzan el borde de la máscara cerebral,
+  erosionada al azar entre `0` y `EROSION_BORDE = 5` vóxeles (en QSM la máscara útil es más ajustada
+  que el borde anatómico) y filtrada para tener entre `5 %` y `25 %` de vóxeles afuera y soporte
+  conexo (`cubo_de_borde_valido`).
+- El dataset entrega 2 canales `[M·(limpia - c), M]` (con `c = valor_del_borde`); `gradiente_del_lote`
+  agrega el ruido y recién **después** multiplica `noisy * mascara` (`L1352`, ceros exactos afuera,
+  igual que $M\cdot(\alpha\chi)$ en el ADMM) y evalúa la pérdida cuadrática sólo dentro de `M`
+  (`L1363`, `test_con_cubos_de_borde_el_ruido_y_la_perdida_van_en_m`).
+- Con `--fraccion-borde 0` no agrega el segundo canal y preserva bit a bit el sorteo clásico. Además,
+  a $64^3$ es imprescindible: ~21 % de los cerebros no alojan ningún cubo interior de $66^3$, pero
+  con cubos de borde todos los volúmenes entran al sorteo de épocas.
+
+### EVALUACIÓN Y ARCHIVOS DE SALIDA
+
+`valida_denoising` (`L1518–1574`), `valida_niveles` (`L1577`) y `valida_ganancias` (`L1602`) llaman a
+`evaluate_denoising3d` (`evaluate.py:66–127`) sobre los 12 recortes $128^3$ de `lista_eval.txt` con
+semilla fija `SEMILLA_VAL + i` (`1234 + i`):
+- **Centrado en el borde (`evaluate.py:87–90`):** antes de anular el exterior de la máscara `M`, resta
+  `c = valor_del_borde` ($\approx 0.18$ en T1), pasa `(noisy - c) * M` por la red y suma `c` a la
+  salida. Sin restar `c`, el escalón artificial a cero en el borde del cerebro T1 valía $1.7\,\text{std}$
+  (contra $0.4\text{–}0.6\,\text{std}$ en mapas $\chi$ de QSM); centrado baja a $0.48\,\text{std}$, y
+  en el interior no cambia nada porque `K1` tiene media cero.
+- Calcula PSNR y NRMSE (`100·‖x̂ - x‖/‖x‖`) en `float64` exclusivamente dentro de `M`.
+- **Diferencia entre `best.pth`, `best_qsm.pth` y `estado-<it>.pth`:** `best.pth` (mejor PSNR) lleva
+  `optimizer`; `best_qsm.pth` (menor `nrmse_min_pct` en COSMOS) **no** lleva `optimizer` (~4.7 MB,
+  listo para inferencia QSM) y guarda `target_std`, `nrmse_min_pct`, `iter_min`, `nrmse_final_pct`,
+  `iteraciones` y `motivo`; para reanudar siempre se usa `estado-<it>.pth`. En `estado.json`, ojo al
+  leer: `qsm_nrmse_mejor_pct` resume el menor NRMSE *final*, mientras que `best_qsm.nrmse_min_pct` es
+  el menor NRMSE *mínimo*.
+
+### SEGUIMIENTO
+
+`abre_seguimiento` (`L1291`), `registra_progreso` (`L1499`) y `ddr/seguimiento.py` (`L1–346`). W&B es
+sólo un espejo de lo escrito en `--out`:
+- En `train3d.py` el default de `--seguimiento` es `"online"`, y `revisa_banderas` (`L970`) verifica
+  `falta_para_online()` antes de cargar datos para fallar rápido en un segundo si falta `wandb` o
+  credencial (`--seguimiento auto` cae a `offline`; `--seguimiento no` ni siquiera importa `wandb`).
+- Cinco alertas automáticas (`alerta`, `L1387`): cada rebobinado, `TRABADA`, PSNR menor que la
+  ruidosa de entrada, caída $\ge \text{CAIDA\_PSNR} = 3.0\text{ dB}$ bajo `best_psnr` (fuera de
+  `gracia_hasta`) y `iter_min == 0` en COSMOS (el ADMM no mejoró $\chi_0$).
+
+### EVALUACIÓN QSM
+
+`evalua_qsm` (`L516`), `evalua_targets` (`L545`), `valida_qsm` (`L1676`) y `valida_sim2` (`L1622`).
+Evalúa la red 3D completa como paso proximal (`k = 1`, `denoiser_3d`) dentro de `admm_wtdv` en dos
+sujetos simulados:
+1. **COSMOS (`datasets/qsm_cosmos`, $160^3$, obligatorio con meseta):** crimen inverso ($\varphi =
+   D * \chi_{\text{COSMOS}} + \text{ruido}$ SNR 100), con máscara `QSM_MASCARA_COSMOS = "desafio"`
+   (`msk.mat`, soporte exacto de $\chi_{\text{COSMOS}}$). Decide `best_qsm.pth` y la meseta.
+2. **Sim2 (`datasets/qsm_sim2_me`, opcional):** sujeto del QSM Challenge 2.0 rehecho desde los ecos
+   con ajuste multi-eco de FANSI (trae desajuste físico real de modelo y bordes). Sólo se registra en
+   `qsm_sim2.jsonl` y W&B; no elige checkpoints ni mueve el `lr`.
+
+Decisiones y constantes vigentes (`L124–142`):
+- **Barrido de `target_std` por sujeto:** como la red no es equivariante a escala y el $\alpha$
+  óptimo sube a medida que avanza el entrenamiento, cada validación corre varios targets y toma el de
+  menor `nrmse_min_pct`: en COSMOS `QSM_TARGETS_COSMOS = (0.0175, 0.042, 0.11)` con
+  `QSM_MU_COSMOS = 0.008` (o `QSM_MU_NOLINEAL_COSMOS = 4.342e-4 * 1.318` si `--qsm-datos-modelo
+  nolineal`); en Sim2 `QSM_TARGETS_SIM2 = (0.058, 0.092)` con `QSM_MU_SIM2 = 0.0232` (o
+  `QSM_MU_NOLINEAL_SIM2 = 0.001309`). En Sim2 existe una cresta diagonal donde $\alpha$ y $\mu$ suben
+  juntos: entre $\mu = 0.0164$ y $0.0328$ el mejor NRMSE al barrer $\alpha$ varía apenas $0.36\text{ pp}$,
+  por lo que fijar $\mu$ por sujeto y barrer `target_std` alcanza. Re-entrenar la red con cambios de
+  receta no estabilizó $(\alpha, \mu)$ entre sujetos.
+- **Parada con referencia (`QSM_MAX_ITER = 100`, `tol = -inf`, `subidas_para_cortar = QSM_SUBIDAS = 2`):**
+  los umbrales `TOL`/`CORTE` del script 2D no cortan en 3D. En su lugar, `evalua_qsm` frena en cuanto
+  el NRMSE contra `chi_gt` sube **2 iteraciones seguidas** (`motivo = "empeora"`, en 25 de 26
+  trayectorias captura el mínimo global con sólo 1–2 pasos extra; en COSMOS cae cerca de $t \approx
+  40$ y en Sim2 cerca de $t \approx 70\text{–}80$) y devuelve el mapa $\chi$ del mínimo visto. Sirve
+  **sólo para comparar checkpoints durante el entrenamiento** porque mira `chi_gt`; antes de usar un
+  checkpoint afuera conviene revisar en `qsm.jsonl` si tras el mínimo se queda plano o diverge.
+- **Aislamiento total:** corre bajo `torch.no_grad()`, sin tocar generadores de PyTorch ni de NumPy, y
+  envuelta en `try/except Exception` + `torch.cuda.empty_cache()` (`L535–542`): ni un `NaN` ni un OOM
+  en QSM pueden alterar un bit ni abortar el entrenamiento (`test_la_evaluacion_qsm_no_toca_el_entrenamiento`).
+  En la 5070 Ti (`rapido`), evaluar 3 targets en COSMOS + 2 en Sim2 cuesta ~8 min cada 500 iteraciones
+  (~11 % del tiempo total).
+
+### ESTABILIDAD
+
+Se retiró del bucle de `train3d.py` (`"estabilidad_lado"` figura en `RETIRADAS`, `L170`, para poder
+reanudar estados antiguos): medir $(T/S)\cdot\lambda_{\max}(\nabla^2 R)$ costaba ~62 s y ~9 GB extra
+por validación y **no predice si el ADMM converge**. La función se conserva en `ddr/qsm3d.py` para
+diagnóstico offline (ver sección `ESTABILIDAD` abajo).
+
+---
+
+## ddr/qsm3d.py
+
+`ddr/qsm3d.py` (`L1–601`) implementa el solver ADMM *plug-and-play* de QSM, las métricas estándar de
+reconstrucción, el cálculo espectral de estabilidad y las láminas ortogonales.
+
+**Mapa rápido del archivo:**
+- `L45–94`: constantes del protocolo de `../tdv` (`L45–59`), del término no lineal FANSI (`L60–72`),
+  del skull-stripping del autor (`L73–79`), de `estabilidad` (`L80–85`) y de láminas (`L86–94`).
+- `L96–167`: `prepara_datos`, `carga_cosmos`, `carga_sim2` y `nrmse_pct`.
+- `L169–235`: `hfen_pct`, `xsim` (ports de FANSI), `residuo_dato_pct`, `factor_cono` y `metricas_chi`.
+- `L237–441`: pasos internos `_z2_nolineal`, `_prox_l1_complejo`, `_z2_l1`, el bucle principal
+  `admm_wtdv` (`L282–430`) y el envoltorio `denoiser_3d` (`L433–441`).
+- `L444–524`: `punto_qsm3d`, `_sin_tf32` y `estabilidad` por iteración de potencia con VJP exacta.
+- `L526–601`: `cortes_centrales`, `lamina_qsm` y `lamina_denoising`.
+
+### PROTOCOLO DEL AUTOR
+
+**Origen:** estructura base de `../tdv/wTDV_QSM_torch_3d.py` (Milovic et al., 2022) **[Port `../tdv`]**,
+generalizada aquí a $k$ denoisers arbitrarios (`k = 3` para la red 2D oficial pasada corte a corte en
+los 3 ejes; `k = 1` para `VNet3D` sobre el volumen entero, **[Propio]**).
+
+El problema variacional $\min_\chi \frac{1}{2}\|W(D\chi - \varphi)\|_2^2 + R(\chi)$ se separa con
+$z_2 = D\chi$ (fidelidad, peso $\mu_2 = 1.0$) y $k$ copias $z_i = \chi$ (prior, peso $\mu/k$ cada una)
+con variables duales escaladas $s_2, s_i$:
+
+```text
+1. x-update (en Fourier, L352–358):
+   χ   = Re F⁻¹[ (μ₂ · D · F(z₂ − s₂) + (μ/k) · Σᵢ F(zᵢ − sᵢ)) / (μ₂ · D² + μ) ]
+
+2. Calibración inicial en t = 0 (sólo con el dato, L360–367):
+   χ₀  = M · χ,     α = target_std / std(χ[M])
+
+3. Paso proximal PnP con máscara dura M en entrada y salida (L401–404):
+   zᵢ  = M · Dᵢ(α · M · (χ + sᵢ)) / α,      sᵢ += χ − zᵢ
+
+4. Paso del dato z₂ (lineal en L407–408; no lineal/L1 abajo) y su dual (L414):
+   z₂  = (W² · φ + μ₂ · (Dχ + s₂)) / (W² + μ₂),      s₂ += Dχ − z₂
+```
+
+Puntos clave al auditar `admm_wtdv` (`L282–430`):
+- **Dos máscaras distintas (`L105, L130–133`):** `datos["mascara"]` ($M$) es la máscara dura que usa
+  el ADMM para fijar $\alpha$ y anular exterior en `z_i` (donde $W^2 = 0$ el TDV sin datos amplifica
+  ruido); `datos["mascara_eval"]` ($M_e$, soporte de `chi_gt != 0` en COSMOS) es donde se miden
+  NRMSE, HFEN y XSIM. En COSMOS con `mascara="desafio"`, ambas son `msk.mat`.
+- **Equivalencia exacta $k=1 \leftrightarrow k=3$:** como cada copia pesa $\mu/k$, repetir tres veces
+  el mismo denoiser ($k=3$) da el mismo iterado que $k=1$ salvo redondeo (`test_k1_es_k3_con_el_mismo_denoiser`).
+- **La red se usa entera (`denoiser_3d`, `L433–441`):** ejecuta `modelo(x, x)[-1]` (los $S=10$ pasos
+  con sus `T` y `lmbda` aprendidos adentro), haciendo `.clone()` porque `[-1]` es una vista del
+  tensor `[S+1, ...]` que de otro modo retendría los $S$ estados intermedios en VRAM.
+- **Criterios de parada (`L380–396`):**
+  1. `TOL = 1.15` y `CORTE = 1.30` **[Port `../tdv`]**: el update relativo porcentual (`x_update`,
+     calculado sin máscara como en el script original, `L370`) marca `converged = True` al bajar de
+     `TOL` y corta si luego el paso previo supera `CORTE`. Dependen fuertemente de la red y quedan
+     apagados (`tol = -inf`) en `train3d.py`.
+  2. `subidas_para_cortar` **[Propio, `L380–386`]**: usado en `train3d.py` (`QSM_SUBIDAS = 2`,
+     `motivo = "empeora"`), guarda `mejor_qsm` y lo devuelve al final (`L421`).
+  3. Corte por `no_finito` **[Propio, `L392`]**: evita correr 100 iteraciones llenas de `NaN`.
+- **Qué pasa fuera de simulación (*in vivo*, medido en el QSM Challenge 2016 y los 8 sujetos de Shi et
+  al., 2022) y qué criterios sin GT se descartaron:**
+  - *In vivo*, el ADMM-PnP **semiconverge** (el NRMSE contra COSMOS alcanza un mínimo intermedio y
+    luego sube $2\text{–}69\text{ pp}$) y el par $(\alpha, \mu)$ óptimo de COSMOS simulado no se
+    traslada ($118\text{–}146\,\%$ de NRMSE porque la relación $\mu/\alpha$ cambia $\sim 16\times$).
+    Parar cuando `x_update < 1.5 %` (regla calibrada en el challenge 2016 y validada en los 8 sujetos
+    de Shi) dejó las trayectorias a $\sim 1.1\text{ pp}$ de su mínimo.
+  - **Criterios sin GT probados y descartados para elegir $\alpha$ o $\mu$:** escalar $\mu \propto
+    1/\text{SNR}^2$ (en Sim2 con $\text{SNR}\times 10$ el $\mu$ óptimo no bajó $\times 100$ sino que
+    quedó igual o subió: $\mu$ sigue al término de datos del sujeto, no al ruido térmico); principio
+    de discrepancia; estacionariedad del update; estadísticas simples de $W^2$, fase o $\nabla\chi_0$;
+    y el criterio $\zeta_{23}$ de Milovic (razón espectral fuera del cono, que con la red no es
+    unimodal). Tampoco sirve cambiar `target_std` a mitad del ADMM (converge al punto fijo del segundo
+    target subiendo el update).
+
+### TÉRMINO DE DATOS NO LINEAL (FANSI)
+
+**Origen: [FANSI]** (`nlTV.m:149–163` y `nlL1TV.m:231–261` traducidos a PyTorch en `L60–72`,
+`L239–280`, `L326–340` y `L406–416`).
+
+En susceptibilidades altas (venas, hemorragias, calcificaciones en Sim2 o *in vivo* a 7 T), la fase se
+envuelve o viola la aproximación lineal, y el modelo físico correcto trabaja sobre el campo complejo
+$e^{i z_2}$ en **radianes**:
+- **Cambio de unidades y de escala de $W^2$ (`L312, L326–332`, crítico):** el término lineal trabaja
+  directamente en ppm con `W2` normalizado a **media 1** dentro de la máscara (`prepara_datos`,
+  `L126`). Los modelos `"nolineal"` y `"l1"` multiplican `phase` por `escala = fase_por_ppm`
+  ($\gamma B_0 \text{TE}$: `FASE_POR_PPM_COSMOS` para $2.8936\text{ T}, 25\text{ ms}$;
+  `FASE_POR_PPM_SIM2` para $7\text{ T}, 8\text{ ms}$) y renormalizan `weight = weight / weight.max()`
+  para tener **máximo 1** como en FANSI (si se deja media 1, $W^2$ alcanza valores $\sim 10$ donde
+  $W^2 \cos(z_2 - \varphi) + \mu_2$ cruza por cero y el paso de Newton diverge). Al salir (`L362,
+  L372, L424`), $\chi$ se divide de vuelta por `escala` para devolver siempre ppm.
+- **`datos_modelo = "nolineal"` (`_z2_nolineal`, `L239–251`):** minimiza $\frac{1}{2}\int W^2 |e^{i z_2}
+  - e^{i\varphi}|^2 + \frac{\mu_2}{2}\|z_2 - (D\chi + s_2)\|_2^2$, cuya condición de optimalidad vóxel
+  a vóxel es $W^2 \sin(z_2 - \varphi) + \mu_2 z_2 - \text{rhs} = 0$, resuelta con hasta
+  `NEWTON_NOLINEAL = 10` pasos de Newton (`TOL_NEWTON = 1e-6`) desde $\text{rhs}/\mu_2$. En Sim2 gana
+  $1.9\text{–}3.8\text{ pp}$ sobre el lineal; en COSMOS (simulado linealmente) empatan.
+- **`datos_modelo = "l1"` (`_prox_l1_complejo` y `_z2_l1`, `L254–279, L412–416`):** agrega la variable
+  compleja $z_3 = e^{i z_2} - e^{i\varphi}$ con umbral suave complejo (`W1 / mu3`, `MU3 = 1.0`) y
+  hasta `NEWTON_L1 = 4` pasos de Newton con piso `PISO_NEWTON_L1 = 0.05` en el denominador y corte si
+  `delta_new > delta`, fiel a `nlL1TV.m`.
+
+### REPRODUCCIÓN
+
+Verificado en `tests/test_qsm3d.py` con el checkpoint 2D color oficial (`k = 3`, `process_axis` de
+`../tdv` y el mismo $\alpha = 4.8591$ a `target_std = 0.06` en COSMOS):
+- **Sin máscaras (`cpu`, `float32`):** `26.8898 %` cortando en $t = 26$, contra `26.89 %` y $t = 26$
+  del log original del autor (diferencia máxima de trayectoria: `0.0026 pp`).
+- **Con máscaras (`cuda`, `bfloat16`):** `25.9393 %` en las 100 iteraciones (sin corte por `TOL`/`CORTE`),
+  contra `25.94 %` de referencia. Contra el bucle del script transcripto en el test sobre volumen
+  sintético, `admm_wtdv` coincide bit a bit (`test_admm_k3_es_el_script`).
+
+### COSTO DEL 3D
+
+- **GPU (`RTX 5070 Ti`, modo `rapido`):** `denoiser_3d` sobre los $160^3$ de COSMOS cuesta `3.41 s`
+  por iteración de ADMM (+10 a +43 s la primera vez que Dynamo compila la forma $160^3$) y `5.19 GiB`
+  de pico de VRAM. Como en `train3d.py` `evalua_qsm` usa techo `QSM_MAX_ITER = 100` con parada en 2
+  subidas (`QSM_SUBIDAS = 2`), COSMOS suele cortar alrededor de $t \approx 40$ (~135–160 s para 3
+  targets) y Sim2 alrededor de $t \approx 70\text{–}80$ (~340–365 s para 2 targets).
+- **CPU (`float32`, 8 hilos):** ~470 s por iteración y `7.77 GB` de RSS (sólo para pruebas chicas).
+
+### ESTABILIDAD
+
+`punto_qsm3d` (`L446–466`) y `estabilidad` (`L484–523`), **100 % [Propio]**:
+- **Qué mide:** un paso de `VNet` tiene jacobiano $(I - \frac{T}{S}\nabla^2 R(x)) / (1 + \frac{\lambda}{S})$.
+  Es no expansivo si todos los autovalores $\mu$ de la Hessiana $\nabla^2 R(x)$ cumplen $-\frac{\lambda}{S}
+  \le \frac{T}{S}\mu \le 2 + \frac{\lambda}{S}$ (`UMBRAL_ESTABILIDAD = 2.0`). `estabilidad` estima
+  $\lambda_{\max} = \max |\mu|$ mediante `ITERS_ESTABILIDAD = 40` iteraciones de potencia sobre
+  productos Hessiano-vector **exactos** (`torch.autograd.grad(g, x, grad_outputs=v)` sobre
+  `type(R).grad`, evitando diferencias finitas y saltando la versión compilada en `bfloat16`), con
+  TF32 y autocast apagados (`_sin_tf32`) y acumulando normas y cociente de Rayleigh en `float64`
+  (verificado contra `eigvalsh` completo a $\sim 10^{-15}$ en volúmenes $6^3$,
+  `test_estabilidad_es_el_autovalor_dominante_de_la_hessiana`).
+- **`punto_qsm3d`:** obtiene el punto real de operación corriendo 1 iteración de `admm_wtdv` con un
+  denoiser espía que captura su entrada $\alpha M \chi_0$ y recorta un cubo de `LADO_ESTABILIDAD = 96`
+  centrado en $M$.
+- **Por qué es diagnóstico y no criterio de selección:** separa a posteriori redes degradadas (en 2D
+  el checkpoint oficial da `paso = 1.27` —expande levemente por curvatura negativa, y globalmente a
+  escala unitaria opera a `4.8`— mientras priores malos dan `1.77–23.9`), pero tener `paso < 2` no
+  garantiza que el ADMM converja.
+
+---
+
+## 6. Módulos de soporte (`ddr/seguimiento.py`, `evaluate.py`, `a_qsm_tdv.py`)
+
+### `ddr/seguimiento.py` (`L1–346`) — W&B sin romper ni ensuciar la corrida [100 % Propio]
+
+Tres problemas reales de `wandb` justifican este módulo:
+1. **Evitar cuelgues interactivos sin red ni credencial (`L38–68`):** `wandb.init(mode="online")` sin
+   API key abre un prompt interactivo que bloquea para siempre un servicio `systemd`. `_hay_credencial`
+   revisa `WANDB_API_KEY`, `WANDB_IDENTITY_TOKEN_FILE` y `~/.netrc` (exigiendo password no vacío) sin
+   siquiera importar `wandb`.
+2. **Identidad al reanudar, bifurcar o descartar tramos (`_identidad`, `L110–132`):** W&B descarta
+   silenciosamente cualquier `run.log(..., step=it)` si `it` es menor que el último paso ya subido.
+   Por eso `<out>/seguimiento.json` guarda el último `paso` registrado:
+   - Si se reanuda desde `desde >= paso` en el mismo `--out`: reabre el **mismo** `run.id`
+     (`resume="allow"`).
+   - Si se reanuda desde un estado **anterior** (`desde < paso`, p. ej. tras descartar un tramo): abre
+     un `run.id` **nuevo** y mueve el viejo a `descartadas`, para no perder los puntos nuevos.
+   - Si `padre` está en otro directorio (una rama): abre corrida nueva agrupada bajo el `grupo` del
+     tronco y anota `padre` y `padre_id` en `config`.
+3. **Cortafuegos `_protegido` (`L215–227`) y `uint8` en láminas (`L247–260`):** cualquier excepción de
+   red o disco en `registra`, `registra_imagenes`, `resumen` o `cierra` marca `caido = True`, imprime
+   un aviso y apaga W&B por el resto de la corrida sin tocar el entrenamiento. `registra_imagenes`
+   exige `dtype == np.uint8` porque `wandb.Image` convierte floats con `astype(uint8)` dejando negras
+   las imágenes en `[0, 1]`.
+
+### `evaluate.py` (`L1–165`) — Inferencia y validación 2D/3D [100 % Propio]
+
+- **`load_vnet` (`L27–34`):** inspecciona `ck["config"]["R"]["type"]` (`"tdv3d"` $\to$ `VNet3D`, si no
+  `VNet2D`) y carga siempre con `strict=True`: es el canario que detecta cualquier renombre accidental
+  en `ddr/`.
+- **`evaluate_denoising` (2D, `L38–62`) vs `evaluate_denoising3d` (3D, `L66–127`):** en 2D aplica el
+  reescalado heurístico del paper (`scale = sigma_ref / sigma`, aproximado porque la red no es
+  equivariante); en 3D **no reescala** (`scale = 1`), aplica máscara cerebral + centrado por
+  `valor_del_borde` (`L87–90`) y pasa tensores a `float64` (`L92`) antes de computar normas sobre
+  $128^3 \approx 2.1\cdot 10^6$ vóxeles.
+
+### `a_qsm_tdv.py` (`L1–124`) — Conversión de checkpoints al repositorio externo `QSM-TDV` [100 % Propio]
+
+Traduce un `.pth` de `train3d.py` al par `checkpoint.pt` + `report.json` que espera `TDVEnergy3D` en
+el repositorio externo `QSM-TDV` (que reconstruye QSM por descenso de gradiente directo sin ADMM):
+- **Mapeo exacto de pesos (`clave_qsm` y `convierte`, `L36–81`):** renombra `K1` $\to$ `analysis`,
+  `KN` $\to$ `energy_head`, separa `mb.{m}.mb.{s}.{0,1}` en `pre_blocks` / `post_blocks` /
+  `coarsest_block`, y expande el buffer `blur` $5^3$ de `ConvScale3d` a `[32, 1, 5, 5, 5]` en
+  `antialias.kernel`. Fija `use_amp: False` porque `QSM-TDV` usa `float16` (rango $\le 65\,504$) y
+  nuestras redes se entrenaron en `bfloat16`/`float32`.
+- **Por qué la equivalencia es exacta en el interior pero NO en el borde (`L8–15`):** `ddr/conv3d.py`
+  desenfoca el **kernel** ($3^3 \to 7^3$) y luego espeja la entrada 3 vóxeles; `QSM-TDV` convoluciona
+  primero el $3^3$ espejando 1 vóxel y después desenfoca el mapa de activaciones espejando 2 vóxeles.
+  Conmutan lejos de las caras, pero en una franja pegada al borde del volumen $\nabla R$ difiere entre
+  `1.2 %` y `3.6 %`, y ningún re-escalado de pesos puede corregir ambos a la vez. Además, `--tau-data`
+  debe recalibrarse porque $\lambda/S$ de denoising T1 no tiene las unidades físicas del dipolo de QSM.

@@ -9,7 +9,7 @@ escribe en el layout `<salida>/images/<split>/*.npy` que leen `ddr.data3d` y `tr
     python datasets/cache_ldm100k3d.py selecciona --escaneo datasets/ldm100k3d/escaneo \\
         --n 2000 8000 --n-eval 12
     python datasets/cache_ldm100k3d.py cachea --lista lista_eval.txt --split val
-    python datasets/cache_ldm100k3d.py cachea --lista lista_train_2000.txt --split train
+    python datasets/cache_ldm100k3d.py cachea --lista lista_train_8000.txt --split train
 
 Los `.npy` salen en float16 `[D, H, W]` y en [0, 1], con `normaliza` (percentil 99.5 de los
 vóxeles positivos a 1.0). Ojo: el volumen conserva el cráneo, que LDM_100k no saca; esto es T1, no
@@ -53,10 +53,9 @@ ESCALARES = ("p995_crudo", "frac_tejido", "frac_oscura_caja", "q10_caja", "q50_c
              "saturados")
 
 # --- SELECCIÓN -------------------------------------------------------------------------------
-# Los de `scripts/selecciona_ldm100k.py`, con que se midió la selección, salvo Z_CALIDAD y N_TRAIN
-# (allá `--n 500 2000 8000`): cambiar uno cambia las listas.
+# Cambiar cualquiera de estos parámetros cambia las listas seleccionadas.
 SEMILLA = 20261008
-N_TRAIN = (2000, 8000)           # 2 000 entran en RAM (~19 GB); 8 000 (~78 GB), no
+N_TRAIN = (2000, 8000)           # 8 000 no entran en RAM (~78 GB): train3d.py los lee del disco
 N_EVAL = 12                      # 12 recortes de 128^3: ≤ 1 min de evaluación a 2.26 µs/vóxel
 COMPONENTES = 32
 # Ningún volumen de los 100 000 pasa de z = 8.1; a 6 salían 31 con anatomía plausible, la cola que
@@ -263,8 +262,13 @@ def selecciona(args: argparse.Namespace) -> None:
 # --- PASO 3: CACHE ---------------------------------------------------------------------------
 
 def cachea_uno(tarea: tuple) -> tuple[str, tuple[int, ...] | None]:
-    """Un sujeto: normaliza, recorta a la caja del tejido con MARGEN y escribe float16."""
+    """Un sujeto: normaliza, recorta a la caja del tejido con MARGEN y escribe float16. Uno ya
+    cacheado se saltea (sale igual: `cachea` es determinista), y se escribe a un temporal: un
+    corte no deja uno a medias con el nombre bueno."""
     sujeto, raw, destino = tarea
+    final = Path(destino) / f"{sujeto}.npy"
+    if final.exists():
+        return sujeto, np.load(final, mmap_mode="r").shape
     try:
         vol = normaliza(np.asarray(nib.load(nifti(raw, sujeto)).dataobj, dtype=np.float32))
     except Exception:
@@ -273,7 +277,10 @@ def cachea_uno(tarea: tuple) -> tuple[str, tuple[int, ...] | None]:
     if caja is None:
         return sujeto, None
     recorte = vol[caja].astype(np.float16)
-    np.save(Path(destino) / f"{sujeto}.npy", recorte)
+    temporal = final.with_suffix(".tmp")
+    with open(temporal, "wb") as f:
+        np.save(f, recorte)
+    temporal.replace(final)
     return sujeto, recorte.shape
 
 
@@ -373,18 +380,15 @@ if __name__ == "__main__":
 #      las colas) y la otra mitad sorteada sin repetir entre los que el voraz no tomó (sigue la
 #      densidad). Se imprime la cobertura —distancia de cada sujeto a su elegido más cercano— de
 #      las tres reglas, `fps`, `sorteo` y `mezcla`, y se escribe sólo la mezcla, como
-#      `lista_train_<N>.txt` (`scripts/selecciona_ldm100k.py` la llamaba `lista_train_mezcla_<N>`).
+#      `lista_train_<N>.txt`.
 # Evaluación y entrenamiento son disjuntos por construcción. Todo sale de un generador con
 # `--seed`, consumido en orden: la lista de un N depende de la lista `--n` entera, porque los
 # sorteos de los N anteriores van antes: `--n 2000 8000` y `--n 500 2000 8000` dan listas de 2 000
 # distintas. Las listas de 2 000 y de 8 000 no están anidadas: comparten la mitad voraz, no la
 # sorteada.
-# Verificado el 2026-10-08, bit a bit: sobre el escaneo completo, `selecciona --z 6 --n 500 2000
-# 8000` da las listas mezcla y el `seleccion.npz` de `scripts/selecciona_ldm100k.py`, que se corrió
-# así; sobre 600 sujetos, `escanea` da su `miniaturas.npy` y su `escalares.npz`. Con los 100 000,
-# todos legibles, a z = 6 quedaban 31 fuera (14 por escalares, 22 por PCA); a Z_CALIDAD = 10,
-# ninguno. Costo: el escaneo, 25.5 min con 8 procesos; la selección, 9 min con BLAS en 32 hilos.
-# Con los defaults, la cobertura de las listas está en `datasets/ldm100k3d/README.md`.
+# Con los 100 000 sujetos legibles, a z = 6 quedaban 31 fuera (14 por escalares, 22 por PCA); a
+# Z_CALIDAD = 10, ninguno. Costo: el escaneo, 25.5 min con 8 procesos; la selección, 9 min con BLAS
+# en 32 hilos. Con los defaults, la cobertura de las listas está en `datasets/ldm100k3d/README.md`.
 # Repetida el 2026-10-08 con BLAS en 16 y en 32 hilos, la lista de evaluación y la de 2 000 salen
 # idénticas; la de 8 000 tiene los mismos sujetos, pero con dos pares de vecinos del voraz en otro
 # orden (X difiere en ≤ 2.9e-6 y el voraz desempata distinto). El orden importa, porque el dataset
@@ -397,7 +401,7 @@ if __name__ == "__main__":
 # caja del tejido (> UMBRAL_TEJIDO) agrandada MARGEN vóxeles y recortada al campo, y `.npy` en
 # float16. float16 tiene 11 bits de mantisa: el error de redondeo en [0.5, 1] es ≤ 2.4e-4, 400
 # veces menor que el ruido de sigma 25 (0.098), y el limpio ES el valor guardado, así que no sesga.
-# Medido el 2026-10-08 sobre 200 volúmenes sorteados con `scripts/mide_tejido_ldm100k3d.py`: la
+# Medido el 2026-10-08 sobre 200 volúmenes sorteados: la
 # caja mide 144–160 x 195–223 x 144–154 y en el eje 2 toca el borde del campo en los 200 (con
 # cráneo, la cabeza llena el volumen). Fuera de la caja todo vale ≤ 0.05 por construcción, y el
 # p99 es 0.0098: el margen agrega aire, no tejido.

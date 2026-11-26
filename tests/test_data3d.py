@@ -5,9 +5,8 @@ de cerebro y las 48 orientaciones hagan lo que dicen, y que la cache y las másc
 Todo corre sobre datos sintéticos: arreglos chicos para `ddr.data3d`, y NIfTI chicos en `tmp_path`
 para los tres subcomandos de `datasets/cache_ldm100k3d.py` y para `combina` de
 `datasets/mascaras_ldm100k3d.py`, nunca sobre LDM_100k. Que el escaneo y la selección repitan bit
-a bit a los scripts que los midieron se verificó aparte, sobre LDM_100k (bloque final de
-`datasets/cache_ldm100k3d.py`), y lo mismo la alineación de las máscaras reales (bitácora,
-«Datos: LDM_100k en 3D»).
+a bit se verificó aparte sobre LDM_100k (bloque final de `datasets/cache_ldm100k3d.py`), igual que
+la alineación de las máscaras reales (bloque final de `datasets/mascaras_ldm100k3d.py`).
 """
 
 import hashlib
@@ -26,6 +25,7 @@ import torch
 from scipy import ndimage
 
 from ddr.data3d import (ORIENTACIONES, PatchDataset3D, VolumeDataset3D, add_noise_ciego,
+                        cubo_de_borde_valido, enmascara_cubo, esquinas_borde, valor_del_borde,
                         esquinas_validas, load_volume, orienta)
 
 CACHE = Path(__file__).resolve().parents[1] / "datasets" / "cache_ldm100k3d.py"
@@ -85,7 +85,7 @@ def test_el_parche_depende_solo_del_indice_global(tmp_path):
     que ser bit a bit el `k * lote + i` del original, con todos los sorteos prendidos."""
     files = [guarda(tmp_path, f"v{j}", np.random.default_rng(j).random((20, 20, 20)))
              for j in range(3)]
-    kw = dict(patch_size=12, length=100, seed=7, signo=True, ganancia=2.0)
+    kw = dict(patch_size=12, length=100, seed=7, signo=True)
     corrida = PatchDataset3D(files, **kw)
     reanudada = PatchDataset3D(files, offset=40, **kw)
     for i in range(10):
@@ -141,19 +141,19 @@ def test_con_los_intentos_agotados_devuelve_el_ultimo(tmp_path):
 
 
 # Tres configuraciones que recorren los sorteos de `PatchDataset3D` sin máscara: el filtro de
-# tejido con intentos de sobra, la reanudación con signo y ganancia, y los intentos agotados.
+# tejido con intentos de sobra, la reanudación con signo, y los intentos agotados.
 CONFIGS_HASH = {
     "receta": dict(patch_size=16, seed=0),
-    "aumentos": dict(patch_size=12, seed=7, offset=40, signo=True, ganancia=2.0),
+    "aumentos": dict(patch_size=12, seed=7, offset=40, signo=True),
     "sin-augment": dict(patch_size=10, seed=3, offset=123, augment=False, min_tejido=0.6,
                         intentos=3),
 }
 # sha256 de los bytes float32 de los parches 0..49 de cada configuración, sobre los volúmenes de
 # `volumenes_hash`. Calculados el 2026-10-12 con un `ddr/data3d.py` sin `mascaras` (numpy 2.5.2,
-# torch 2.13.0).
+# torch 2.13.0); «aumentos», el 2026-11-04, sin la ganancia, que pasó a `train3d.py`.
 HASHES = {
     "receta": "ba6f592d4616a6c08ec2b3c17505015ac1a51346b2062d6bd0e3ffaf3dd05a68",
-    "aumentos": "dc2fadfcd9d1ed16cdb2cd1fa38f3936725313a651f6488423a606653b54809b",
+    "aumentos": "481c826ec919ed67578c144bb72c5fda429c53494d134276626e247b2e836197",
     "sin-augment": "e248bac37e2457f5524b2ce600e8beda30a6ec4358b039b3061fac4a2879a13d",
 }
 
@@ -185,20 +185,20 @@ def test_sin_mascara_los_parches_son_los_de_antes(tmp_path):
     assert hashes_sin_mascara(tmp_path) == HASHES
 
 
-def test_signo_y_ganancia_no_cambian_la_geometria(tmp_path):
-    """Los aumentos de intensidad se sortean al final: el parche aumentado es el mismo parche por
-    un factor ±g con g en [1/2, 2], y aparecen los dos signos. Por default no hay ninguno."""
+def test_el_signo_no_cambia_la_geometria(tmp_path):
+    """El signo se sortea al final: el parche aumentado es el mismo parche por ±1, y aparecen los
+    dos. Por default no hay signo."""
     files = [guarda(tmp_path, f"v{j}", 0.1 + np.random.default_rng(j).random((20, 20, 20)))
              for j in range(2)]
     base = PatchDataset3D(files, patch_size=12, seed=1)
-    aum = PatchDataset3D(files, patch_size=12, seed=1, signo=True, ganancia=2.0)
+    aum = PatchDataset3D(files, patch_size=12, seed=1, signo=True)
     signos = set()
     for i in range(40):
         x, y = base[i], aum[i]
         assert x.min() >= 0
         factor = float((y * x).sum() / (x * x).sum())
         assert torch.allclose(y, factor * x, rtol=1e-5, atol=1e-6)
-        assert 0.5 - 1e-6 <= abs(factor) <= 2.0 + 1e-6
+        assert abs(factor) == pytest.approx(1.0, abs=1e-6)
         signos.add(factor > 0)
     assert signos == {True, False}
 
@@ -300,7 +300,7 @@ def test_con_mascara_el_parche_depende_solo_del_indice_global(tmp_path):
     """Lo mismo que sin máscara: reanudar en `offset` da los mismos parches, también si las
     máscaras llegan de un generador (como las lee `train3d.py`, una por vez)."""
     files, mascaras = volumenes_con_mascara(tmp_path, np.random.default_rng(4))
-    kw = dict(patch_size=6, length=100, seed=7, signo=True, ganancia=2.0)
+    kw = dict(patch_size=6, length=100, seed=7, signo=True)
     corrida = PatchDataset3D(files, mascaras=mascaras, **kw)
     reanudada = PatchDataset3D(files, offset=40, mascaras=(m for m in mascaras), **kw)
     for i in range(10):
@@ -360,6 +360,31 @@ def test_volume_dataset_se_corre_adentro_y_no_rellena(tmp_path):
     assert [n for _, n in VolumeDataset3D([f, g], recorte=12, names=["b"])] == ["b"]
     with pytest.raises(FileNotFoundError):
         VolumeDataset3D([f], recorte=12, names=["c"])
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="cuenta descriptores en /proc")
+def test_el_dataset_lee_del_disco_sin_descriptores(tmp_path):
+    """Los volúmenes float16 quedan mapeados del disco, de sólo lectura y con los valores del
+    archivo, sin un descriptor abierto por archivo; uno en otro tipo, en RAM como antes."""
+    rng = np.random.default_rng(0)
+    files = [guarda(tmp_path, f"v{i}", rng.random((20, 24, 28))) for i in range(40)]
+    abiertos = len(os.listdir("/proc/self/fd"))
+    ds = PatchDataset3D(files, patch_size=16, length=10)
+    assert len(os.listdir("/proc/self/fd")) <= abiertos
+    for f, v in zip(files, ds.volumes):
+        assert v.dtype == np.float16 and not v.flags.writeable
+        assert np.array_equal(v, np.load(f))
+    # En orden de Fortran, como la deja `cachea` desde el NIfTI: mapeada igual, con sus parches.
+    fortran = tmp_path / "fortran.npy"
+    np.save(fortran, np.asfortranarray(np.load(files[0])))
+    a, b = (PatchDataset3D([g], patch_size=16, length=10, seed=3) for g in (files[0], fortran))
+    assert not b.volumes[0].flags.writeable and b.volumes[0].flags.f_contiguous
+    assert all(torch.equal(a[i], b[i]) for i in range(10))
+    otro = tmp_path / "f32.npy"
+    np.save(otro, rng.random((20, 24, 28)).astype(np.float32))
+    v = PatchDataset3D([otro], patch_size=16, length=10).volumes[0]
+    assert v.dtype == np.float16 and v.flags.writeable
+    assert np.array_equal(v, np.load(otro).astype(np.float16))
 
 
 def test_load_volume(tmp_path):
@@ -538,6 +563,12 @@ def test_cache_escanea_selecciona_y_cachea(rawdata, tmp_path):
     guardado = np.load(archivos[0])
     assert guardado.dtype == np.float16 and guardado.ndim == 3
     assert np.array_equal(guardado, v[tuple(caja)].astype(np.float16))
+    # Relanzada, saltea lo ya cacheado sin reescribirlo y no deja temporales.
+    antes = {f.name: f.stat().st_mtime_ns for f in archivos}
+    corre("cachea", "--lista", "lista_train_8.txt", "--split", "train", "--rawdata", str(rawdata),
+          "--salida", str(salida), "--procesos", "2")
+    assert {f.name: f.stat().st_mtime_ns
+            for f in sorted((salida / "images" / "train").iterdir())} == antes
 
     # Y `ddr.data3d` lee lo que la cache escribió.
     ds = PatchDataset3D.from_root(salida, ("train",), patch_size=16, length=8)
@@ -612,3 +643,116 @@ def test_combina_alinea_las_mascaras_con_la_cache(rawdata, tmp_path):
     assert "sub-000001: el .npy cacheado no es normaliza(NIfTI)[caja]" in r.stdout
     assert "train: 2/3 máscaras" in r.stdout
     assert not (salida / "mascaras" / "train" / "sub-000001.npy").exists()
+
+
+# --- CUBOS DE BORDE --------------------------------------------------------------------------
+
+def test_esquinas_borde_contra_fuerza_bruta():
+    """Las candidatas a cubo de borde son las de los cubos con algo afuera y a lo sumo `fuera_max`
+    afuera, como en la definición; con un tope, una de cada ceil(n / tope), en orden."""
+    rng = np.random.default_rng(10)
+    for forma, p in (((9, 10, 11), 3), ((12, 8, 10), 4)):
+        m = bolas(forma, rng, n=4, radios=(2, 5))
+        grilla = tuple(n - p + 1 for n in forma)
+        a_mano = [int(np.ravel_multi_index(c, grilla))
+                  for c in itertools.product(*(range(n) for n in grilla))
+                  if 0.75 * p ** 3 <= m[c[0]:c[0] + p, c[1]:c[1] + p, c[2]:c[2] + p].sum()
+                  < p ** 3]
+        assert len(a_mano) > 7
+        assert esquinas_borde(m, p).tolist() == a_mano
+        tope = esquinas_borde(m, p, maximo=7)
+        paso = -(-len(a_mano) // 7)
+        assert tope.tolist() == a_mano[::paso] and len(tope) <= 7
+    assert esquinas_borde(np.ones((6, 6, 6), bool), 3).size == 0
+
+
+def test_enmascara_cubo():
+    """Un cubo de borde como en el ADMM: la máscara erosionada (el borde del cubo no cuenta como
+    afuera), la limpia centrada en la capa exterior de esa máscara (su media ahí es 0) y ceros
+    afuera. Una erosión que la vaciaría no se aplica."""
+    rng = np.random.default_rng(11)
+    limpia = rng.random((12, 12, 12)).astype(np.float32) + 0.2
+    m = np.zeros((12, 12, 12), bool)
+    m[:, :, :8] = True                       # medio cubo: el borde está en el eje 2
+    for erosion in range(6):
+        x, mm = enmascara_cubo(limpia, m, erosion)
+        esperada = ndimage.binary_erosion(m, iterations=erosion, border_value=1) if erosion else m
+        assert np.array_equal(mm.astype(bool), esperada)
+        assert mm[:, :, :8 - erosion].all() and not mm[:, :, 8 - erosion:].any()
+        assert (x[~esperada] == 0).all()
+        capa = esperada & ~ndimage.binary_erosion(esperada, border_value=1)
+        assert abs(float(x[capa].mean())) < 1e-6
+        c = valor_del_borde(limpia, esperada)
+        np.testing.assert_allclose(x[esperada], limpia[esperada] - c, rtol=1e-6)
+    chica = np.zeros_like(m)
+    chica[5:7, 5:7, 5:7] = True
+    assert np.array_equal(enmascara_cubo(limpia, chica, 5)[1].astype(bool), chica)
+
+
+def test_cubos_de_borde_en_el_dataset(tmp_path):
+    """Con `fraccion_borde`, cada parche lleva su máscara en el canal 1: los de borde la cruzan (con
+    ceros afuera en el canal 0), los de adentro van enteros y sin tocar (la máscara en 1, la limpia
+    como sin la opción). La fracción de borde es la pedida, y el parche sigue dependiendo sólo de su
+    índice global. Sin la opción, un canal y los parches de siempre."""
+    files, mascaras = volumenes_con_mascara(tmp_path, np.random.default_rng(12))
+    kw = dict(patch_size=6, length=400, seed=3, mascaras=mascaras)
+    ds = PatchDataset3D(files, fraccion_borde=0.4, **kw)
+    assert all(e.size for e in ds.bordes)
+    de_borde = 0
+    for i in range(400):
+        x = ds[i]
+        assert x.shape == (2, 6, 6, 6) and x.dtype == torch.float32
+        limpia, m = x[0], x[1]
+        assert set(m.unique().tolist()) <= {0.0, 1.0} and m.any()
+        if bool(m.all()):
+            assert bool((limpia == 1.0).all())               # un cubo de adentro, sin tocar
+        else:
+            de_borde += 1
+            assert bool((limpia[m == 0] == 0).all())
+    assert 0.3 < de_borde / 400 < 0.5
+    validos = [cubo_de_borde_valido(ds[i][1].numpy() > 0) for i in range(400)
+               if not bool(ds[i][1].all())]
+    assert sum(validos) >= 0.9 * len(validos)
+    reanudada = PatchDataset3D(files, fraccion_borde=0.4, offset=100,
+                               **{**kw, "mascaras": (m for m in mascaras)})
+    assert all(torch.equal(reanudada[i], ds[100 + i]) for i in range(20))
+    todos = PatchDataset3D(files, fraccion_borde=1.0, **kw)
+    assert all(not bool(todos[i][1].all()) for i in range(100))
+    sin = PatchDataset3D(files, **kw)
+    assert sin[0].shape == (1, 6, 6, 6)
+    with pytest.raises(ValueError, match="fraccion_borde"):
+        PatchDataset3D(files, fraccion_borde=0.4, patch_size=6)
+    with pytest.raises(ValueError, match="fraccion_borde"):
+        PatchDataset3D(files, fraccion_borde=1.5, **kw)
+
+
+def test_con_cubos_de_borde_entra_un_volumen_sin_cubos_de_adentro(tmp_path):
+    """A 64³, uno de cada cinco cerebros no aloja un cubo entero (docs/porque-del-codigo.md, CUBOS
+    DE BORDE): con
+    cubos de borde entra igual al sorteo y da sólo de borde; sin ellos, queda afuera con un aviso."""
+    files, mascaras = volumenes_con_mascara(tmp_path, np.random.default_rng(5))
+    chica = np.zeros_like(mascaras[1])
+    chica[5:12, 5:12, 5:12] = True             # 7^3: no entra un cubo de 6 + 2
+    mascaras = [mascaras[0], chica, mascaras[2]]
+    ds = PatchDataset3D(files, patch_size=6, length=10, fraccion_borde=0.4, mascaras=mascaras)
+    assert ds.con_esquinas == [0, 1, 2] and ds.esquinas[1].size == 0 and ds.bordes[1].size
+    solo = PatchDataset3D(files[1:2], patch_size=6, length=50, fraccion_borde=0.4,
+                          mascaras=[chica])
+    assert all(not bool(solo[i][1].all()) for i in range(50))
+    with pytest.warns(UserWarning, match="fuera del sorteo"):
+        PatchDataset3D(files, patch_size=6, length=10, mascaras=mascaras)
+
+
+def test_cubo_de_borde_valido():
+    """Un cubo de borde tiene entre el 5 y el 25 % afuera de su máscara ya erosionada, y esa máscara
+    es conexa: un plano de corte que deja el 10 % afuera vale; el 30 %, el 2 % o dos bloques
+    separados, no."""
+    def cubo(afuera):
+        m = np.ones((20, 20, 20), bool)
+        m[:, :, 20 - afuera:] = False
+        return m
+    assert cubo_de_borde_valido(cubo(2)) and cubo_de_borde_valido(cubo(5))
+    assert not cubo_de_borde_valido(cubo(6)) and not cubo_de_borde_valido(cubo(0))
+    dos = cubo(2)
+    dos[:, 9, :] = False                       # un surco que la parte en dos: 15 % afuera
+    assert not cubo_de_borde_valido(dos)

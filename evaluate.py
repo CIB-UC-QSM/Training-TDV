@@ -3,11 +3,8 @@
     python evaluate.py checkpoints/Oficiales/tdv3-3-25-f32-color.pth --file-list datasets/bsds500/cbsd68.txt
     python evaluate.py runs/replica/best.pth --sigma 50
 
-Para sigma distinto del de entrenamiento se aplica el reescalado del paper (sec. 5.2): se lleva la
-entrada al nivel de ruido de referencia y se devuelve la salida a su escala. Es una aproximación de
-dominio, no una identidad: la red NO es escala-equivariante —bias-free no alcanza— y el esquema
-completo se desvía 15-28 % de VNet(cz) = c·VNet(z) (medido el 2026-09-06; AGENTS.md, «Lo que ya
-se sabe»).
+Para otro sigma se aplica el reescalado del paper (sec. 5.2): la entrada al nivel de ruido de
+referencia y la salida de vuelta. Es una aproximación: la red no es escala-equivariante.
 """
 
 from __future__ import annotations
@@ -20,7 +17,7 @@ import numpy as np
 import torch
 
 from ddr.data import ImageDataset2D, add_noise, psnr
-from ddr.data3d import UMBRAL_TEJIDO
+from ddr.data3d import UMBRAL_TEJIDO, valor_del_borde
 from ddr.model import VNet2D, VNet3D
 from ddr.qsm3d import nrmse_pct
 
@@ -28,9 +25,8 @@ __all__ = ["load_vnet", "evaluate_denoising", "evaluate_denoising3d"]
 
 
 def load_vnet(path, device="cpu", efficient: bool = False) -> tuple[VNet2D | VNet3D, dict]:
-    """Carga un checkpoint (oficial o propio), 2D o 3D según el `type` de su regularizador: los
-    de `train3d.py` dicen `tdv3d`. `strict=True` a propósito: si el port divergiera en nombres o
-    formas, queremos que falle ruidosamente."""
+    """Carga un checkpoint (oficial o propio), 2D o 3D según el `type` de su regularizador, con
+    `strict=True`: si el port divergiera en nombres o formas, falla."""
     ck = torch.load(path, map_location="cpu", weights_only=False)
     vnet = VNet3D if ck["config"]["R"].get("type") == "tdv3d" else VNet2D
     model = vnet(ck["config"], efficient=efficient)
@@ -69,16 +65,15 @@ def evaluate_denoising(model, dataset, sigma=25.0, sigma_ref=25.0, device="cpu",
 @torch.no_grad()
 def evaluate_denoising3d(model, dataset, sigma=25.0, device="cpu", seed=1234, data_range=1.0,
                          noise_scale=255.0, amp=None, umbral_tejido=UMBRAL_TEJIDO,
-                         devuelve_primero: bool = False) -> dict:
-    """PSNR medio sobre los recortes fijos de un `VolumeDataset3D`, con una realización de ruido
-    fija por volumen: en todo el recorte y sólo en tejido (vóxeles LIMPIOS > `umbral_tejido`).
-    También el NRMSE (%) de la salida en los dos, y, si el dataset tiene `cerebro`, los PSNR en el
-    cerebro (`*_cerebro`); sin él, esas claves no están.
+                         devuelve_primero: bool = False, ganancia: float = 1.0) -> dict:
+    """PSNR y NRMSE (%) medios sobre los recortes de un `VolumeDataset3D`, con un ruido fijo por
+    volumen y sin reescalar sigma.
 
-    `amp` es el dtype de autocast del modo de la corrida (`MODES[modo]["amp"]`): se evalúa como se
-    entrena. Sin reescalado de sigma: se evalúa al `sigma` que se pasa (en `train3d.py`, el de
-    --sigma y los de --val-snr). Con `devuelve_primero`, `primero` lleva limpia, ruidosa y salida
-    del volumen 0, para la lámina.
+    Con las máscaras del dataset (`cerebro`), la red recibe M·(v − c), como χ en el ADMM (c, el
+    valor del limpio en el borde del cerebro, se suma a la salida), y todo se mide en M
+    (docs/porque-del-codigo.md, MÁSCARA DE CEREBRO). Sin ellas, en el recorte y en el tejido.
+    `ganancia` multiplica la entrada y divide la salida. `amp` es el dtype de autocast de la
+    corrida. Con `devuelve_primero`, `primero` lleva limpia, ruidosa y salida del volumen 0.
     """
     tipo = torch.device(device).type
     cerebro = getattr(dataset, "cerebro", None)
@@ -88,39 +83,43 @@ def evaluate_denoising3d(model, dataset, sigma=25.0, device="cpu", seed=1234, da
         clean = clean.unsqueeze(0)
         gen = torch.Generator(device="cpu").manual_seed(seed + i)
         noisy = add_noise(clean, sigma, gen, noise_scale)
-        entrada = noisy.to(device)
+        m = None if cerebro is None else torch.from_numpy(cerebro[i])[None, None]
+        c = 0.0 if m is None else valor_del_borde(clean[0, 0].numpy(), cerebro[i])
+        entrada = (noisy if m is None else (noisy - c) * m).mul(ganancia).to(device)
         with torch.autocast(tipo, dtype=amp, enabled=amp is not None):
-            denoised = model(entrada, entrada)[-1].float().cpu()
-        # La máscara sale del limpio: la del ruidoso cambiaría con cada realización.
-        tejido = clean > umbral_tejido
-        # En float64: la norma de 2 M de valores en float32 acumula en float32.
-        y, x = clean.double().numpy(), denoised.double().numpy()
-        rows.append({
-            "name": name,
-            "fraccion_tejido": float(tejido.float().mean()),
-            "psnr_noisy": psnr(noisy, clean, data_range),
-            "psnr_denoised": psnr(denoised, clean, data_range),
-            "psnr_noisy_tejido": psnr(noisy[tejido], clean[tejido], data_range),
-            "psnr_denoised_tejido": psnr(denoised[tejido], clean[tejido], data_range),
-            "nrmse_denoised": nrmse_pct(x, y),
-            "nrmse_denoised_tejido": nrmse_pct(x, y, tejido.numpy()),
-        })
-        if cerebro is not None:
-            m = torch.from_numpy(cerebro[i])[None, None]
-            rows[-1].update(psnr_noisy_cerebro=psnr(noisy[m], clean[m], data_range),
-                            psnr_denoised_cerebro=psnr(denoised[m], clean[m], data_range),
-                            nrmse_noisy_cerebro=nrmse_pct(noisy.double().numpy(), y, m.numpy()),
-                            nrmse_denoised_cerebro=nrmse_pct(x, y, m.numpy()))
+            denoised = model(entrada, entrada)[-1].float().cpu() / ganancia + c
+        # En float64: la norma en float32 de 2 M de valores pierde precisión.
+        y, x, r = clean.double().numpy(), denoised.double().numpy(), noisy.double().numpy()
+        if m is not None:
+            mm = m.numpy()
+            rows.append({"name": name,
+                         "psnr_noisy": psnr(noisy[m], clean[m], data_range),
+                         "psnr_denoised": psnr(denoised[m], clean[m], data_range),
+                         "nrmse_noisy": nrmse_pct(r, y, mm),
+                         "nrmse_denoised": nrmse_pct(x, y, mm)})
+        else:
+            # La máscara sale del limpio: la del ruidoso cambiaría con cada realización.
+            tejido = clean > umbral_tejido
+            rows.append({
+                "name": name,
+                "fraccion_tejido": float(tejido.float().mean()),
+                "psnr_noisy": psnr(noisy, clean, data_range),
+                "psnr_denoised": psnr(denoised, clean, data_range),
+                "psnr_noisy_tejido": psnr(noisy[tejido], clean[tejido], data_range),
+                "psnr_denoised_tejido": psnr(denoised[tejido], clean[tejido], data_range),
+                "nrmse_noisy": nrmse_pct(r, y),
+                "nrmse_denoised": nrmse_pct(x, y),
+                "nrmse_denoised_tejido": nrmse_pct(x, y, tejido.numpy()),
+            })
         if devuelve_primero and i == 0:
-            primero = (clean[0, 0].numpy(), noisy[0, 0].numpy(), denoised[0, 0].numpy())
+            vista = (lambda v: v) if m is None else (lambda v: v * m)
+            primero = (vista(clean)[0, 0].numpy(), vista(noisy)[0, 0].numpy(),
+                       vista(denoised)[0, 0].numpy())
 
-    claves = ["psnr_noisy", "psnr_denoised", "psnr_noisy_tejido", "psnr_denoised_tejido",
-              "nrmse_denoised", "nrmse_denoised_tejido"]
-    if cerebro is not None:
-        claves += ["psnr_noisy_cerebro", "psnr_denoised_cerebro", "nrmse_noisy_cerebro",
-                   "nrmse_denoised_cerebro"]
+    claves = [k for k in rows[0] if k not in ("name", "fraccion_tejido")] if rows else []
     return {
         "sigma": sigma,
+        "region": "recorte" if cerebro is None else "cerebro",
         "num_volumenes": len(rows),
         **{k: float(np.mean([r[k] for r in rows])) for k in claves},
         "per_volume": rows,

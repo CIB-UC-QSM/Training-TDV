@@ -109,7 +109,8 @@ def test_el_rebobinado_devuelve_pesos_y_momentos_exactos():
 def test_el_segundo_rebobinado_al_mismo_respaldo_tambien_devuelve_adam():
     """El test de arriba rebobina una vez. El lazo de `t1-guard-2delta-5k` empezó en el SEGUNDO
     rebobinado a la it 1 756: `opt.load_state_dict` adopta los tensores que recibe, y los pasos
-    dados entre uno y otro habían mutado el respaldo (bitácora, «El disyuntor en 3D»)."""
+    dados entre uno y otro habían mutado el respaldo (docs/porque-del-codigo.md, DISYUNTOR DE
+    LOTES)."""
     modelo = torch.nn.Linear(4, 2)
     opt = torch.optim.Adam(modelo.parameters(), lr=1e-2, betas=train.BETAS)
 

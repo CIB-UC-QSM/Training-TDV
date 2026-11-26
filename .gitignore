@@ -21,13 +21,15 @@ runs
 *.nii.gz
 
 # Checkpoints: se versionan los oficiales (los tests de reproducción dependen de ellos) y los
-# entrenados elegidos (copias sin el estado del optimizador, 1.6 MB c/u). Las negaciones van
-# DESPUÉS de *.pth, porque en git gana la última regla que coincide.
+# entrenados elegidos (copias sin el estado del optimizador: 1.6 MB en 2D, 4.5 MB en 3D). Las
+# negaciones van DESPUÉS de *.pth, porque en git gana la última regla que coincide.
 checkpoints/*
 !checkpoints/Oficiales/
 !checkpoints/Entrenados/
+!checkpoints/Entrenados3D/
 !checkpoints/Oficiales/*.pth
 !checkpoints/Entrenados/*.pth
+!checkpoints/Entrenados3D/*.pth
 
 # Datasets: las imágenes no se versionan; las listas, los README y los scripts que arman
 # ldm100k3d sí. Para re-incluir algo hay que excluir el CONTENIDO (dir/*) y no el directorio, porque
@@ -35,7 +37,10 @@ checkpoints/*
 datasets/*
 !datasets/cache_ldm100k3d.py
 !datasets/mascaras_ldm100k3d.py
-!datasets/prepara_sim2.py
+!datasets/fit_multieco.py
+!datasets/arma_sim2_me.py
+!datasets/challenge2016.py
+!datasets/shi2022.py
 !datasets/bsds500/
 datasets/bsds500/*
 !datasets/bsds500/cbsd68.txt
@@ -45,15 +50,8 @@ datasets/ldm100k3d/*
 !datasets/ldm100k3d/lista_*.txt
 !datasets/ldm100k3d/README.md
 
-# Herramientas de la construcción del entrenador (mediciones, veredictos, hooks): quedan locales.
-scripts/
-
 # PDFs de papers: pesados (~67 MB). Se versionan solo las notas destiladas.
 docs/papers/*.pdf
-
-# Figuras de las etapas: pesan (~33 MB) y se rehacen con sus scripts. Quedan locales.
-docs/Sanity Check/*
-!docs/Sanity Check/resumen/
 
 # Cachés
 .pytest_cache/
@@ -61,4 +59,8 @@ docs/Sanity Check/*
 
 # Configuración local de agentes
 .claude/
+.agents/
 CLAUDE.md
+
+# Desarrollo del Abstract
+abstract/

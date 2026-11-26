@@ -38,4 +38,4 @@ Se evalúa sobre CBSD68 (68 imágenes de `val`).
   27.34 % de RMSE; `t8delta-100k-s1` y los otros de σ = 25 quedan en 28.4–28.5 % sin converger;
   `ciego2d-35k` converge en 33 iteraciones, a 33.18 %. En el punto del solver, (T/S)·ρ(∇²R) es 2.14
   en el ciego, con el dominante negativo (el paso expande ×3.13), y en el oficial el paso expande
-  ×1.27. El PSNR no ordena estos priors: bitácora, «Lo que dejó el 2D».
+  ×1.27. El PSNR no ordena estos priors (`docs/porque-del-codigo.md`, EVALUACIÓN QSM).
