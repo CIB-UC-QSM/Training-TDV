@@ -13,6 +13,7 @@ viven en [`datasets/`](../datasets/).
 | `poder_logrank.py` | Potencia estadística del test log-rank sobre tiempos de evento (modelo Weibull o trazas de referencia) |
 | `guardia_tanda.py` | Hook `PreToolUse` (Claude Code y Antigravity) que bloquea mutar `.venv` activo o `runs/<X>/codigo/` |
 | `statusline.sh` | Línea de estado opcional para sesiones interactivas |
+| `abstract_ismrm/` | Rehace las figuras finales del abstract ISMRM del 28-10 ([README](abstract_ismrm/README.md)) |
 
 ## Ejemplos rápidos
 

@@ -39,6 +39,7 @@ datasets/*
 !datasets/mascaras_ldm100k3d.py
 !datasets/fit_multieco.py
 !datasets/arma_sim2_me.py
+!datasets/prepara_sim2.py
 !datasets/challenge2016.py
 !datasets/shi2022.py
 !datasets/bsds500/
